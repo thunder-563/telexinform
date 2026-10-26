@@ -3,12 +3,11 @@ import sqlite3
 import logging
 import json
 import io
-import aiohttp
 from datetime import datetime, timezone, timedelta
 from contextlib import closing
 
 from aiohttp import web
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -35,7 +34,7 @@ AUTHORIZED_API_TOKEN = os.getenv("AUTHORIZED_API_TOKEN", "").strip()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("telexinform")
 
-# Global State Dictionary for Support and Payment flows
+# Global State Dictionary for Search, Support and Payment flows
 USER_STATE = {}
 
 # ============== DATABASE ==============
@@ -184,7 +183,6 @@ def register(uid, referrer=None):
             conn.execute("UPDATE users SET tokens = MIN(token_capacity, tokens + ?) WHERE user_id = ?", (ref_reward, valid_referrer))
             conn.execute("INSERT OR IGNORE INTO referral_rewards (referrer_id, referred_id, reward, created_at) VALUES (?, ?, ?, ?)", (valid_referrer, uid, ref_reward, now()))
             
-            # Milestone Check
             total_refs = conn.execute("SELECT COUNT(*) as c FROM referral_rewards WHERE referrer_id = ?", (valid_referrer,)).fetchone()['c']
             if total_refs == 5:
                 conn.execute("UPDATE users SET tokens = tokens + 500 WHERE user_id = ?", (valid_referrer,))
@@ -249,7 +247,7 @@ def ext_menu_kb():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🎁 Daily Reward", callback_data="daily_bonus"), InlineKeyboardButton("🏆 Top Referrals", callback_data="leaderboard")],
         [InlineKeyboardButton("🎟 Redeem Code", callback_data="promo_info")],
-        [InlineKeyboardButton("📝 Mass search", callback_data="vip_locked")],
+        [InlineKeyboardButton("📝 Mass search", callback_data="sec_advanced")],
         [InlineKeyboardButton("❓ FAQ Guide", callback_data="faq")],
         [InlineKeyboardButton("💰 Balance replenishment", callback_data="fill_balance")],
         [InlineKeyboardButton("👥 Referral system", callback_data="referral")],
@@ -311,7 +309,7 @@ async def check_maintenance_and_ban(update: Update):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await check_maintenance_and_ban(update): return
     user = update.effective_user
-    USER_STATE.pop(user.id, None) # Clear any stuck state
+    USER_STATE.pop(user.id, None)
     referrer = int(context.args[0]) if context.args and context.args[0].isdigit() else None
     is_new, credited = register(user.id, referrer)
     if is_new and credited:
@@ -508,7 +506,6 @@ async def reply_ticket_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.effective_message.reply_text(f"Failed to send: {e}")
 
-
 # ============== CALLBACK HANDLERS ==============
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -615,8 +612,13 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await query.edit_message_text("🔎 **Search Tools**\nSelect search type:", parse_mode="Markdown", reply_markup=search_sections_kb())
 
     elif data.startswith("sec_"):
+        search_type = data.split("_")[1]
+        USER_STATE[uid] = f"SEARCH_{search_type.upper()}"
         await query.answer()
-        return await query.edit_message_text(f"Selected category: {data}\n*Send your query in chat.*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="search")]]))
+        return await query.edit_message_text(
+            f"🔎 **Search by {search_type.capitalize()}**\n\n*Send your query/target in chat below:*",
+            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="search")]])
+        )
 
     elif data == "shop":
         await query.answer()
@@ -683,8 +685,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "number_lookup":
         await query.answer()
-        msg = "📱 **Number Lookup Active**\n\nTo search, please reply with the number." if AUTHORIZED_API_URL else "📱 **Number Lookup**\n\nAPI endpoint is currently not configured by the admin."
-        return await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
+        USER_STATE[uid] = "SEARCH_PHONE"
+        return await query.edit_message_text("📱 **Number Lookup Active**\n\nTo search, please send the phone number in chat.", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
 
     elif data == "settings":
         await query.answer()
@@ -739,7 +741,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
 
-# Handles both Texts and Photos (for payments)
+# Handles both Texts and Photos (for searches, support tickets and payments)
 async def general_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await check_maintenance_and_ban(update): return
     uid = update.effective_user.id
@@ -755,8 +757,7 @@ async def general_message_handler(update: Update, context: ContextTypes.DEFAULT_
                 await context.bot.send_message(admin, f"🆘 **New Support Ticket**\nFrom ID: `{uid}`\nName: {update.effective_user.full_name}\n\nMessage: {query_text}", parse_mode="Markdown")
             except: pass
             
-        await update.effective_message.reply_text("✅ Your request has been sent to the admin. Go to the menu: /start")
-        return
+        return await update.effective_message.reply_text("✅ Your request has been sent to the admin. Go to the menu: /start")
 
     # Payment Approval Mode
     elif state and state.startswith("PAYMENT_"):
@@ -773,15 +774,16 @@ async def general_message_handler(update: Update, context: ContextTypes.DEFAULT_
                 )
             except: pass
             
-        await update.effective_message.reply_text("✅ Payment proof sent to Admin for verification. Please wait for approval.\n\nGo to Menu: /start")
-        return
+        return await update.effective_message.reply_text("✅ Payment proof sent to Admin for verification. Please wait for approval.\n\nGo to Menu: /start")
 
-    # Normal Search Mode
+    # Search Mode (Mail, Phone, Name, IP, etc.)
     query_text = update.message.text
     if not query_text: return
+
+    search_category = state if state and state.startswith("SEARCH_") else "GENERAL_SEARCH"
+    log_search(uid, "text_search", f"[{search_category}] {query_text}")
     
-    log_search(uid, "text_search", query_text)
-    msg = f"🔍 Searching for `{query_text}`...\n\n❌ Data not found in public records."
+    msg = f"🔍 Searching (`{search_category.replace('SEARCH_', '')}`) for `{query_text}`...\n\n❌ Data not found in public records."
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔔 Alert Me (When Found)", callback_data="alert_me")],
         [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
@@ -851,7 +853,7 @@ def main():
     application.add_handler(CallbackQueryHandler(callbacks))
     application.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, general_message_handler))
 
-    log.info("Starting TelexInform Master Build with FULL Features...")
+    log.info("Starting TelexInform Master Build with Fixed Search & Admin Security...")
     application.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
