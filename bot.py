@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from contextlib import closing
 
 from aiohttp import web
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -34,6 +34,9 @@ AUTHORIZED_API_TOKEN = os.getenv("AUTHORIZED_API_TOKEN", "").strip()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("telexinform")
+
+# Global State Dictionary for Support and Payment flows
+USER_STATE = {}
 
 # ============== DATABASE ==============
 def db():
@@ -121,14 +124,6 @@ def init_db():
             )
         """)
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS search_alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                query TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
             CREATE TABLE IF NOT EXISTS notifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -137,20 +132,16 @@ def init_db():
             )
         """)
 
+        # Safe Column Migrations
         existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         cols_to_add = {
             "is_banned": "INTEGER NOT NULL DEFAULT 0",
             "last_daily_bonus": "TEXT DEFAULT NULL",
-            "incognito_mode": "INTEGER NOT NULL DEFAULT 0",
-            "searches_count": "INTEGER NOT NULL DEFAULT 0",
-            "balance": "REAL NOT NULL DEFAULT 0",
-            "tokens": "INTEGER NOT NULL DEFAULT 10000",
-            "token_capacity": "INTEGER NOT NULL DEFAULT 10000"
+            "incognito_mode": "INTEGER NOT NULL DEFAULT 0"
         }
         for col_name, col_def in cols_to_add.items():
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
-
         conn.commit()
 
 def get_setting(key, default=None):
@@ -233,6 +224,10 @@ def add_notification(uid, message):
         conn.execute("INSERT INTO notifications (user_id, message, created_at) VALUES (?, ?, ?)", (uid, message[:1000], now()))
         conn.commit()
 
+def notification_rows(uid):
+    with closing(db()) as conn:
+        return conn.execute("SELECT message, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+
 def get_badge(searches):
     if searches >= 100: return "🕵️‍♂️ Master"
     if searches >= 50: return "🕵️ Explorer"
@@ -255,19 +250,13 @@ def ext_menu_kb():
         [InlineKeyboardButton("🎁 Daily Reward", callback_data="daily_bonus"), InlineKeyboardButton("🏆 Top Referrals", callback_data="leaderboard")],
         [InlineKeyboardButton("🎟 Redeem Code", callback_data="promo_info")],
         [InlineKeyboardButton("📝 Mass search", callback_data="vip_locked")],
-        [InlineKeyboardButton("❓ Answers to frequent qu...", callback_data="faq")],
+        [InlineKeyboardButton("❓ FAQ Guide", callback_data="faq")],
         [InlineKeyboardButton("💰 Balance replenishment", callback_data="fill_balance")],
         [InlineKeyboardButton("👥 Referral system", callback_data="referral")],
         [InlineKeyboardButton("🎁 Give a subscription", callback_data="give_sub")],
         [InlineKeyboardButton("📱 Number Lookup", callback_data="number_lookup"), InlineKeyboardButton("🛒 Shop / Premium", callback_data="shop")],
         [InlineKeyboardButton("👤 My Account", callback_data="account"), InlineKeyboardButton("🆔 User Info", callback_data="userinfo")],
         [InlineKeyboardButton("⬅️ Back", callback_data="home")]
-    ])
-
-def account_kb():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📜 My Search History", callback_data="my_history")],
-        [InlineKeyboardButton("⬅️ Back to Menu", callback_data="ext_menu")]
     ])
 
 def search_sections_kb():
@@ -304,6 +293,9 @@ def admin_kb():
         [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
     ])
 
+def exit_state_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel / Exit Mode", callback_data="exit_state")]])
+
 # ============== CHECK INTERCEPTOR ==============
 async def check_maintenance_and_ban(update: Update):
     uid = update.effective_user.id
@@ -319,6 +311,7 @@ async def check_maintenance_and_ban(update: Update):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await check_maintenance_and_ban(update): return
     user = update.effective_user
+    USER_STATE.pop(user.id, None) # Clear any stuck state
     referrer = int(context.args[0]) if context.args and context.args[0].isdigit() else None
     is_new, credited = register(user.id, referrer)
     if is_new and credited:
@@ -333,8 +326,8 @@ async def help_cmd(update, context):
     await update.effective_message.reply_text(
         "📘 **TelexInform Commands**\n\n"
         "/start — Main menu\n/help — Help\n/ping — Test bot\n/id — Telegram ID\n/referral — Referral link\n/redeem <code> — Claim promo\n\n"
-        "🛠 **Admin Commands**\n/admin — Dashboard\n/check <id> — User stats & JSON history\n/addbalance <id> <amount> — Update balance\n"
-        "/ban <id> | /unban <id> — Ban control\n/maintenance — Toggle maintenance\n/backup — Export DB\n/broadcast <msg> — Announcement\n/createpromo <code> <tokens/balance> <amount> <uses>",
+        "🛠 **Admin Commands**\n/admin — Dashboard\n/check <id> — User stats & history\n/addbalance <id> <amount> — Update balance\n"
+        "/ban <id> | /unban <id> — Ban control\n/maintenance — Toggle maintenance\n/backup — Export DB\n/broadcast <msg> — Announcement\n/createpromo <code> <type> <amount> <uses>\n/reply <id> <msg> — Reply to ticket",
         parse_mode="Markdown",
         reply_markup=home_kb(update.effective_user.id)
     )
@@ -352,32 +345,20 @@ async def referral_cmd(update, context):
     await update.effective_message.reply_text(
         f"👥 **Refer & Earn Milestones**\n\nYour link:\n`https://t.me/{me.username}?start={uid}`\n\n"
         f"Successful referrals: {refs}\n\n🎯 **Milestones:**\n• 5 Invites = +500 Tokens\n• 10 Invites = 1 Week VIP",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]])
+        parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]])
     )
 
 # --- ADMIN COMMANDS ---
 async def admin_cmd(update, context):
     if update.effective_user.id not in ADMIN_IDS: return
-    text = (
-        "🛠 **Admin Command Center**\n\n"
-        "`/check <id>` - View user details & JSON history\n"
-        "`/addbalance <id> <amount>` - Add/Deduct balance\n"
-        "`/ban <id>` | `/unban <id>` - User restriction\n"
-        "`/maintenance` - Toggle Maintenance Mode\n"
-        "`/backup` - Download Database File\n"
-        "`/broadcast <msg>` - Send Announcement\n"
-        "`/createpromo <code> <type> <amount> <uses>`"
-    )
+    text = "🛠 **Admin Command Center**\n\nUse commands like `/check`, `/addbalance`, `/ban`, `/broadcast`, `/createpromo`, `/reply`."
     await update.effective_message.reply_text(text, parse_mode="Markdown", reply_markup=admin_kb())
 
 async def addbalance_cmd(update, context):
     if update.effective_user.id not in ADMIN_IDS: return
-    if len(context.args) < 2:
-        return await update.effective_message.reply_text("Usage: `/addbalance <id> <amount>`", parse_mode="Markdown")
+    if len(context.args) < 2: return await update.effective_message.reply_text("Usage: `/addbalance <id> <amount>`", parse_mode="Markdown")
     try:
-        target_id = int(context.args[0])
-        amount = float(context.args[1])
+        target_id, amount = int(context.args[0]), float(context.args[1])
         update_balance(target_id, amount)
         await update.effective_message.reply_text(f"✅ Added {amount} to user `{target_id}`.", parse_mode="Markdown")
         try: await context.bot.send_message(target_id, f"💰 Your balance has been updated by Admin: {amount}$")
@@ -428,8 +409,7 @@ async def broadcast_cmd(update, context):
                 await context.bot.send_message(uid, f"📢 **Announcement**\n\n{message}", parse_mode="Markdown")
                 add_notification(uid, message)
                 sent += 1
-            except:
-                failed += 1
+            except: failed += 1
     await update.effective_message.reply_text(f"✅ Broadcast finished.\nSent: {sent}\nSkipped/Failed: {failed}")
 
 async def stats_cmd(update, context):
@@ -440,9 +420,7 @@ async def api_cmd(update, context):
     if update.effective_user.id not in ADMIN_IDS: return
     status_url = "🟢 Configured" if AUTHORIZED_API_URL else "🔴 Not Configured"
     status_token = "🟢 Configured" if AUTHORIZED_API_TOKEN else "🔴 Not Configured"
-    await update.effective_message.reply_text(
-        f"📡 **API Configuration Status**\n\nEndpoint: {status_url}\nToken: {status_token}", parse_mode="Markdown"
-    )
+    await update.effective_message.reply_text(f"📡 **API Configuration Status**\n\nEndpoint: {status_url}\nToken: {status_token}", parse_mode="Markdown")
 
 async def check_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS: return
@@ -519,6 +497,18 @@ async def redeem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     await update.effective_message.reply_text(f"🎉 **Redeemed!** You got {promo['reward_amount']} {promo['reward_type']}.", parse_mode="Markdown")
 
+async def reply_ticket_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS: return
+    if len(context.args) < 2: return await update.effective_message.reply_text("Usage: `/reply <user_id> <message>`", parse_mode="Markdown")
+    target_id = int(context.args[0])
+    msg = " ".join(context.args[1:])
+    try:
+        await context.bot.send_message(target_id, f"👨‍💻 **Admin Reply:**\n\n{msg}", parse_mode="Markdown")
+        await update.effective_message.reply_text(f"✅ Reply sent to `{target_id}`.", parse_mode="Markdown")
+    except Exception as e:
+        await update.effective_message.reply_text(f"Failed to send: {e}")
+
+
 # ============== CALLBACK HANDLERS ==============
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -531,10 +521,30 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "vip_locked":
         return await query.answer("🔒 This is a Premium feature. Upgrade in Shop to unlock.", show_alert=True)
-    elif data.startswith("pay_") or data == "give_sub" or data == "faq":
-        return await query.answer("Payment module pending. Please contact admin.", show_alert=True)
+    
+    elif data == "support":
+        USER_STATE[uid] = "SUPPORT_TICKET"
+        await query.answer()
+        return await query.edit_message_text(
+            "❓ **You have entered technical support mode.**\n\nDescribe your problem with one message and I will answer here.",
+            parse_mode="Markdown", reply_markup=exit_state_kb()
+        )
+        
+    elif data.startswith("pay_"):
+        method = data.split("_")[1].upper()
+        USER_STATE[uid] = f"PAYMENT_{method}"
+        await query.answer()
+        return await query.edit_message_text(
+            f"💳 **Payment Method: {method}**\n\nPlease make the payment to the Admin's details and **send the Screenshot or Transaction ID here.**",
+            parse_mode="Markdown", reply_markup=exit_state_kb()
+        )
 
-    if data == "daily_bonus":
+    elif data == "exit_state":
+        USER_STATE.pop(uid, None)
+        await query.answer("Mode cancelled.")
+        return await query.edit_message_text("🏠 **TelexInform Dashboard**", parse_mode="Markdown", reply_markup=home_kb(uid))
+
+    elif data == "daily_bonus":
         row = user_row(uid)
         last_bonus = row['last_daily_bonus']
         can_claim = False
@@ -547,250 +557,4 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with closing(db()) as conn:
                 conn.execute("UPDATE users SET tokens = tokens + 10, last_daily_bonus = ? WHERE user_id = ?", (now(), uid))
                 conn.commit()
-            await query.answer("🎁 Daily Bonus Claimed! +10 Tokens.", show_alert=True)
-            await query.edit_message_text("🏠 **TelexInform Dashboard**", parse_mode="Markdown", reply_markup=home_kb(uid))
-        else:
-            await query.answer("⏳ You have already claimed today. Come back tomorrow!", show_alert=True)
-        return
-
-    elif data == "promo_info":
-        return await query.answer("Send /redeem <code_name> in chat to claim vouchers!", show_alert=True)
-
-    elif data == "leaderboard":
-        with closing(db()) as conn:
-            top_users = conn.execute("""
-                SELECT referrer_id, COUNT(*) as refs 
-                FROM referral_rewards 
-                GROUP BY referrer_id 
-                ORDER BY refs DESC LIMIT 10
-            """).fetchall()
-        lb_text = "🏆 **Top 10 Referrals**\n\n"
-        if not top_users: lb_text += "No referrals yet."
-        else:
-            for i, r in enumerate(top_users, 1):
-                lb_text += f"{i}. User ID `{r['referrer_id']}` : {r['refs']} invites\n"
-        return await query.edit_message_text(lb_text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
-
-    elif data == "my_history":
-        row = user_row(uid)
-        if row['incognito_mode'] == 1:
-            text = "👻 **Incognito Mode is ON.**\n\nYour search history is hidden from this screen to protect your privacy."
-        else:
-            with closing(db()) as conn:
-                history = conn.execute("SELECT action, query_text, created_at FROM request_logs WHERE user_id = ? AND action='text_search' ORDER BY id DESC LIMIT 10", (uid)).fetchall()
-            text = "📜 **Your Recent Search History**\n*(Last 10 queries)*\n\n"
-            if not history: text += "No history found."
-            else:
-                for h in history: text += f"• `{h['query_text']}` ({h['created_at'].split(' ')[0]})\n"
-        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="account")]]))
-
-    elif data == "bot_status":
-        with closing(db()) as conn:
-            tot_users = conn.execute("SELECT COUNT(*) as c FROM users").fetchone()['c']
-            tot_searches = conn.execute("SELECT COUNT(*) as c FROM request_logs WHERE action='text_search'").fetchone()['c']
-        text = f"🌐 **Live Bot Status**\n\n👥 **Total Users:** {tot_users}\n🔍 **Total Searches Performed:** {tot_searches}\n✅ **System:** Online & Secure"
-        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]]))
-
-    elif data == "alert_me":
-        return await query.answer("🔔 Alert Saved! You will be notified if data appears.", show_alert=True)
-
-    elif data == "home":
-        await query.answer()
-        return await query.edit_message_text("🏠 **TelexInform Dashboard**", parse_mode="Markdown", reply_markup=home_kb(uid))
-
-    elif data == "ext_menu":
-        await query.answer()
-        return await query.edit_message_text("🗄 **Menu Options**", parse_mode="Markdown", reply_markup=ext_menu_kb())
-
-    elif data == "search":
-        await query.answer()
-        return await query.edit_message_text("🔎 **Search Tools**\nSelect search type:", parse_mode="Markdown", reply_markup=search_sections_kb())
-
-    elif data.startswith("sec_"):
-        await query.answer()
-        return await query.edit_message_text(f"Selected category: {data}\n*Send your query in chat.*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="search")]]))
-
-    elif data == "shop":
-        await query.answer()
-        row = user_row(uid)
-        if not row: register(uid); row = user_row(uid)
-        balance_usd = row['balance']
-        balance_inr = round(balance_usd * 95)
-        text = (
-            f"👛 **Your balance:** {balance_usd}$ ( {balance_inr} ₹ )\n\n"
-            "💎 **Subscription:** Free Tier\n"
-            "🚧 **Search depth:** 300\n"
-            f"🪙 **Tokens:** {row['tokens']}/{row['token_capacity']}\n"
-            "❤️ **Tokens regeneration:** 0.1 per second\n\n"
-            "The cost of subscription:\n"
-            "0.3$ ( 29 ₹ ) - ⏱ 1 hour\n1$ ( 95 ₹ ) - 📅 1 day\n3$ ( 285 ₹ ) - 🍺 1 week\n"
-            "5$ ( 476 ₹ ) - 🌙 1 month\n30$ ( 2855 ₹ ) - 🎄 1 year\n100$ ( 9516 ₹ ) - 🔥 Forever"
-        )
-        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=shop_kb())
-
-    elif data.startswith("buy_") or data.startswith("upg_") or data == "fill_balance":
-        await query.answer()
-        return await query.edit_message_text("💸 Not enough money! Burn the balance in one of the ways below.", parse_mode="Markdown", reply_markup=payment_methods_kb())
-
-    elif data == "account":
-        await query.answer()
-        row = user_row(uid)
-        if not row: register(uid); row = user_row(uid)
-        badge = get_badge(row['searches_count'])
-        text = (
-            f"👤 **MY ACCOUNT** {badge}\n\n"
-            f"🆔 **Telegram ID:** `{uid}`\n"
-            f"🪙 **Tokens:** {row['tokens']}\n"
-            f"💵 **Balance:** {row['balance']:.2f}\n"
-            f"📊 **Searches Done:** {row['searches_count']}\n"
-            f"👥 **Referrals:** {referrals(uid)}\n"
-        )
-        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=account_kb())
-
-    elif data == "referral":
-        await query.answer()
-        me = await context.bot.get_me()
-        refs = referrals(uid)
-        text = (
-            f"👥 **Refer & Earn Milestones**\n\n"
-            f"🔗 Link: `https://t.me/{me.username}?start={uid}`\n\n"
-            f"Your Invites: {refs}\n\n"
-            "🎯 **Milestones:**\n• 5 Invites = +500 Tokens\n• 10 Invites = 1 Week VIP\n"
-        )
-        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
-
-    elif data == "settings":
-        await query.answer()
-        row = user_row(uid)
-        if not row: register(uid); row = user_row(uid)
-        incognito_stat = "ON 👻" if row['incognito_mode'] == 1 else "OFF"
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"🌐 Lang: {row['language'].upper()}", callback_data="home"), InlineKeyboardButton(f"🔔 Notif: {'ON' if row['notifications_enabled'] else 'OFF'}", callback_data="toggle_notif")],
-            [InlineKeyboardButton(f"👻 Incognito Mode: {incognito_stat}", callback_data="toggle_incognito")],
-            [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
-        ])
-        return await query.edit_message_text("⚙️ **Settings**\nCustomize your bot experience.", parse_mode="Markdown", reply_markup=kb)
-
-    elif data == "toggle_incognito":
-        await query.answer()
-        row = user_row(uid)
-        new_val = 0 if row['incognito_mode'] == 1 else 1
-        update_pref(uid, "incognito_mode", new_val)
-        query.data = "settings"
-        return await callbacks(update, context)
-
-    elif data == "toggle_notif":
-        await query.answer()
-        row = user_row(uid)
-        new_val = 0 if row['notifications_enabled'] == 1 else 1
-        update_pref(uid, "notifications_enabled", new_val)
-        query.data = "settings"
-        return await callbacks(update, context)
-
-    # --- ADMIN CALLBACK ACTIONS ---
-    elif data in ("admin", "stats", "apistatus", "admin_maintenance", "admin_backup"):
-        if uid not in ADMIN_IDS:
-            return await query.answer("Admin only.", show_alert=True)
-        await query.answer()
-        if data == "admin":
-            return await query.edit_message_text("🛠 **Admin Dashboard**", parse_mode="Markdown", reply_markup=admin_kb())
-        elif data == "stats":
-            return await query.edit_message_text(f"📊 **Statistics**\nTotal Registered Users: {user_count()}", parse_mode="Markdown", reply_markup=admin_kb())
-        elif data == "apistatus":
-            status_url = "🟢 Yes" if AUTHORIZED_API_URL else "🔴 No"
-            status_tok = "🟢 Yes" if AUTHORIZED_API_TOKEN else "🔴 No"
-            return await query.edit_message_text(f"📡 **API Status**\nEndpoint: {status_url}\nToken: {status_tok}", parse_mode="Markdown", reply_markup=admin_kb())
-        elif data == "admin_maintenance":
-            current = get_setting('maintenance_mode', '0')
-            new_s = '1' if current == '0' else '0'
-            set_setting('maintenance_mode', new_s)
-            st = "ON 🔴" if new_s == '1' else "OFF 🟢"
-            return await query.edit_message_text(f"🛠 Maintenance mode toggled: {st}", parse_mode="Markdown", reply_markup=admin_kb())
-        elif data == "admin_backup":
-            await query.message.reply_text("📦 Backup requested...")
-            try:
-                with open(DB_FILE, "rb") as f:
-                    await query.message.reply_document(document=f, filename="bot_users_backup.db", caption=f"Backup - {now()}")
-            except Exception as e:
-                await query.message.reply_text(f"Error: {e}")
-
-    await query.answer()
-
-async def text_handler(update, context):
-    if await check_maintenance_and_ban(update): return
-    uid = update.effective_user.id
-    query_text = update.message.text
-    log_search(uid, "text_search", query_text)
-    
-    msg = f"🔍 Searching for `{query_text}`...\n\n❌ Data not found in public records."
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔔 Alert Me (When Found)", callback_data="alert_me")],
-        [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
-    ])
-    await update.effective_message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
-
-# ============== HEALTH SERVER (FOR RENDER) ==============
-async def health_root(request):
-    return web.Response(text="TelexInform bot is online and running.")
-
-async def health_check(request):
-    return web.json_response({"ok": True, "service": "telexinform", "timestamp": now()})
-
-async def post_init(application):
-    web_app = web.Application()
-    web_app.router.add_get("/", health_root)
-    web_app.router.add_get("/health", health_check)
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    application.bot_data["health_runner"] = runner
-    log.info("Health server started on port %s", PORT)
-
-async def post_shutdown(application):
-    runner = application.bot_data.get("health_runner")
-    if runner: await runner.cleanup()
-
-# ============== START BOT ==============
-def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN missing. Please set it in Render Environment Variables.")
-
-    init_db()
-
-    application = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
-
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", help_cmd))
-    application.add_handler(CommandHandler("ping", ping))
-    application.add_handler(CommandHandler("id", id_cmd))
-    application.add_handler(CommandHandler("referral", referral_cmd))
-    application.add_handler(CommandHandler("redeem", redeem_cmd))
-    
-    # Admin Handlers
-    application.add_handler(CommandHandler("admin", admin_cmd))
-    application.add_handler(CommandHandler("check", check_user_cmd))
-    application.add_handler(CommandHandler("addbalance", addbalance_cmd))
-    application.add_handler(CommandHandler("ban", ban_cmd))
-    application.add_handler(CommandHandler("unban", unban_cmd))
-    application.add_handler(CommandHandler("maintenance", maintenance_cmd))
-    application.add_handler(CommandHandler("backup", backup_cmd))
-    application.add_handler(CommandHandler("broadcast", broadcast_cmd))
-    application.add_handler(CommandHandler("stats", stats_cmd))
-    application.add_handler(CommandHandler("apitest", api_cmd))
-    application.add_handler(CommandHandler("createpromo", createpromo_cmd))
-
-    application.add_handler(CallbackQueryHandler(callbacks))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-
-    log.info("Starting TelexInform Master Build...")
-    application.run_polling(drop_pending_updates=True)
-
-if __name__ == "__main__":
-    main()
+            await query.answer("🎁 Daily Bonus Claim
