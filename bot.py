@@ -21,8 +21,8 @@ from telegram.ext import (
 
 # ---------------- CONFIGURATION ----------------
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-API_TOKEN = os.getenv("LEAK_API_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("8883531961:AAEwKZ4g5Wk7bAO9fccHUy_yjUloSWW1Mls", "").strip()
+API_TOKEN = os.getenv("8832424926:QTaR3W3e", "").strip()
 API_URL = "https://leakosintapi.com/"
 
 DB_FILE = os.getenv("DB_FILE", "bot_users.db")
