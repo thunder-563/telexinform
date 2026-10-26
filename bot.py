@@ -170,14 +170,27 @@ def notification_rows(uid):
 # ============== KEYBOARDS ==============
 def home_kb(uid):
     rows = [
-        [InlineKeyboardButton("🔎 Search Tools", callback_data="search"), InlineKeyboardButton("📱 Number Lookup", callback_data="number_lookup")],
-        [InlineKeyboardButton("🛒 Shop / Premium", callback_data="shop"), InlineKeyboardButton("👤 My Account", callback_data="account")],
-        [InlineKeyboardButton("👥 Refer & Earn", callback_data="referral"), InlineKeyboardButton("⚙️ Settings", callback_data="settings")],
-        [InlineKeyboardButton("🔔 Notifications", callback_data="notifications"), InlineKeyboardButton("🆘 Help & Support", callback_data="support")],
+        [InlineKeyboardButton("🔎 Search Tools", callback_data="search"), InlineKeyboardButton("⚙️ Settings", callback_data="settings")],
+        [InlineKeyboardButton("🆘 Help & Support", callback_data="support"), InlineKeyboardButton("🗄 Menu", callback_data="ext_menu")],
     ]
     if uid in ADMIN_IDS:
         rows.append([InlineKeyboardButton("🛠 Admin Dashboard", callback_data="admin")])
     return InlineKeyboardMarkup(rows)
+
+def ext_menu_kb():
+    return InlineKeyboardMarkup([
+        # Image Left Side Items
+        [InlineKeyboardButton("📝 Mass search", callback_data="sec_advanced")],
+        [InlineKeyboardButton("❓ Answers to frequent qu...", callback_data="faq")],
+        [InlineKeyboardButton("💰 Balance replenishment", callback_data="fill_balance")],
+        [InlineKeyboardButton("👥 Referral system", callback_data="referral")],
+        [InlineKeyboardButton("🎁 Give a subscription", callback_data="give_sub")],
+        # Shifted Items
+        [InlineKeyboardButton("📱 Number Lookup", callback_data="number_lookup"), InlineKeyboardButton("🛒 Shop / Premium", callback_data="shop")],
+        [InlineKeyboardButton("👤 My Account", callback_data="account"), InlineKeyboardButton("🆔 User Info", callback_data="userinfo")],
+        [InlineKeyboardButton("🔔 Notifications", callback_data="notifications")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="home")]
+    ])
 
 def search_sections_kb():
     return InlineKeyboardMarkup([
@@ -198,7 +211,7 @@ def shop_kb():
         [InlineKeyboardButton("🌙 1 month", callback_data="buy_1m"), InlineKeyboardButton("🎄 1 year", callback_data="buy_1y"), InlineKeyboardButton("🔥 Forever", callback_data="buy_forever")],
         [InlineKeyboardButton("🚧 Search depth", callback_data="upg_depth"), InlineKeyboardButton("🪙 Tokens limit", callback_data="upg_tokens"), InlineKeyboardButton("❤️ Token regen", callback_data="upg_regen")],
         [InlineKeyboardButton("💳 Fill the balance", callback_data="fill_balance")],
-        [InlineKeyboardButton("⬅️ Back", callback_data="home")]
+        [InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]
     ])
 
 def payment_methods_kb():
@@ -210,7 +223,7 @@ def payment_methods_kb():
     ])
 
 def back_kb():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]])
 
 def admin_kb():
     return InlineKeyboardMarkup([
@@ -334,9 +347,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
     uid = user.id
     
-    # Handle payment method clicks (Dummy response for now)
-    if data.startswith("pay_"):
-        await query.answer("Payment gateway abhi link nahi hua hai. Kripya Admin se contact karein.", show_alert=True)
+    if data.startswith("pay_") or data == "give_sub":
+        await query.answer("Payment module pending. Please contact admin.", show_alert=True)
+        return
+    elif data == "faq":
+        await query.answer("FAQ section is under development.", show_alert=True)
         return
 
     await query.answer()
@@ -344,298 +359,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "home":
         await query.edit_message_text("🏠 **TelexInform Dashboard**", parse_mode="Markdown", reply_markup=home_kb(uid))
         
+    elif data == "ext_menu":
+        await query.edit_message_text(
+            "🗄 **Menu Options**\n\nChoose an option from the menu below:",
+            parse_mode="Markdown", reply_markup=ext_menu_kb()
+        )
+        
     elif data == "shop":
         row = user_row(uid)
-        if not row: register(uid); row = user_row(uid)
-        
-        balance_usd = row['balance']
-        balance_inr = round(balance_usd * 95)
-        
-        text = (
-            f"👛 **Your balance:** {balance_usd}$ ( {balance_inr} ₹ )\n\n"
-            "💎 **Your subscription time:** There is no subscription\n"
-            "🚧 **Search depth:** 300\n"
-            f"🪙 **Your tokens:** {row['tokens']}/{row['token_capacity']}\n"
-            "❤️ **Tokens regeneration:** 0.1 per second\n\n"
-            "The cost of subscription. It is bought for a while.\n"
-            "0.3$ ( 29 ₹ ) - ⏱ 1 hour\n"
-            "1$ ( 95 ₹ ) - 📅 1 day\n"
-            "3$ ( 285 ₹ ) - 🍺 1 week\n"
-            "5$ ( 476 ₹ ) - 🌙 1 month\n"
-            "30$ ( 2855 ₹ ) - 🎄 1 year\n"
-            "100$ ( 9516 ₹ ) - 🔥 Forever\n\n"
-            "The cost of improvements. They are bought forever.\n"
-            "1$ ( 95 ₹ ) - 🚧 Search depth +100\n"
-            "1$ ( 95 ₹ ) - 🪙 Tokens limit +10 000\n"
-            "1$ ( 95 ₹ ) - ❤️ Token regeneration +0.1"
-        )
-        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=shop_kb())
-
-    # Handle insufficient balance when clicking any shop item or "Fill the balance"
-    elif data.startswith("buy_") or data.startswith("upg_") or data == "fill_balance":
-        await query.edit_message_text(
-            "💸 Not enough money! Burn the balance in one of the ways below.",
-            parse_mode="Markdown",
-            reply_markup=payment_methods_kb()
-        )
-
-    elif data == "search":
-        await query.edit_message_text(
-            "🔎 **Search Tools**\n\n"
-            "Select the type of data you want to search for from the sections below:",
-            parse_mode="Markdown", reply_markup=search_sections_kb()
-        )
-    
-    # --- SEARCH SECTIONS ---
-    elif data == "sec_mail":
-        await query.edit_message_text(
-            "📧 **Search by mail**\n\n"
-            "├ `example@gmail.com` - Search for specific mail\n"
-            "├ `example@` - Search without taking domain into account\n"
-            "└ `@gmail.com` - Search for certain domains\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    elif data == "sec_name":
-        await query.edit_message_text(
-            "👤 **Search by name or Nick**\n\n"
-            "├ `Petrov`\n"
-            "├ `Petrov Maxim`\n"
-            "├ `Petrov Sergeevich`\n"
-            "├ `Maxim Sergeevich`\n"
-            "├ `Petrov Maxim Sergeevich`\n"
-            "└ `ShadowPlayer228`\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    elif data == "sec_phone":
-        await query.edit_message_text(
-            "📱 **Search by phone number**\n\n"
-            "├ `+79002206090`\n"
-            "├ `79002206090`\n"
-            "└ `89002206090`\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    elif data == "sec_pass":
-        await query.edit_message_text(
-            "🔑 **Password search**\n\n"
-            "└ `123qwe`\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    elif data == "sec_car":
-        await query.edit_message_text(
-            "🚗 **Search by car**\n\n"
-            "├ `O999MY777` - Search for cars in the Russian Federation\n"
-            "├ `BO4561AX` - Search for cars by the Criminal Code\n"
-            "└ `XTA21150053965897` - Search by VIN\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    elif data == "sec_ip":
-        await query.edit_message_text(
-            "📍 **Search by IP**\n\n"
-            "└ `127.0.0.1`\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    elif data == "sec_social":
-        await query.edit_message_text(
-            "🌐 **Social Media Search**\n\n"
-            "✈️ **Telegram**\n"
-            "├ `Petrov Ivan` - By name and surname\n"
-            "├ `314159265` - By ID account\n"
-            "└ `Petivan` - By username\n\n"
-            "📘 **Facebook & 🌟 VKontakte & 📸 Instagram**\n"
-            "├ `Petrov Ivan` - Search by name and surname\n"
-            "└ `314159265` - Search by ID account\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    elif data == "sec_advanced":
-        await query.edit_message_text(
-            "🔄 **Composite & File Search**\n\n"
-            "📁 **Mass search through file:**\n"
-            "Encoding UTF-8. One request on each line.\n\n"
-            "🔗 **Composite requests formats:**\n"
-            "├ `Petrov 79002206090`\n"
-            "├ `Maxim Sergeevich 127.0.0.1`\n"
-            "├ `Petrov Maxim Sergeevich 02/16/1995`\n"
-            "├ `ShadowPlayer228 example@gmail.com`\n"
-            "├ `Maxim Sergeevich Moscow`\n"
-            "├ `example@gmail.com 123qwe`\n"
-            "└ `ShadowPlayer228 16.08.1994`\n\n"
-            "You can also search multiple data at once. Indicate each request on a separate line to execute simultaneously.\n\n"
-            "*Send your query in chat.*", parse_mode="Markdown", reply_markup=search_back_kb()
-        )
-    # -----------------------
-
-    elif data == "number_lookup":
-        if not AUTHORIZED_API_URL:
-            msg = "📱 **Number Lookup**\n\nAPI endpoint is currently not configured by the admin."
-        else:
-            msg = "📱 **Number Lookup Active**\n\nTo search, please reply with the number."
-        await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=back_kb())
-
-    elif data == "account":
-        row = user_row(uid)
-        if not row: register(uid); row = user_row(uid)
-        nickname = f"@{user.username}" if user.username else "---"
-        text = (
-            "👤 **MY ACCOUNT**\n\n"
-            f"🆔 **Telegram ID:** `{uid}`\n"
-            f"👤 **Name:** {user.full_name or '---'}\n"
-            f"🔗 **Username:** {nickname}\n"
-            f"💎 **Subscription:** Free Tier\n"
-            f"🪙 **Tokens:** {row['tokens']} / {row['token_capacity']}\n"
-            f"❤️ **Token regeneration:** 0.1/sec (Simulated Display)\n"
-            f"🚧 **Search depth:** 300\n"
-            f"📊 **Search Requests:** {row['searches_count']}\n"
-            f"⚙️ **API Requests:** {row['api_requests_count']}\n"
-            f"📝 **File Queries:** {row['file_queries_count']}\n"
-            f"💵 **Balance:** {row['balance']:.2f} {row['currency']}\n"
-            f"💳 **Withdrawal:** {row['withdrawal_balance']:.2f} {row['currency']}\n"
-            f"👥 **Referrals:** {referrals(uid)}\n"
-            f"🪞 **Mirror users:** 0\n"
-            f"🇺🇸 **Language:** {row['language'].upper()}\n"
-            f"⌚ **Time zone:** {row['timezone']}\n"
-            f"📅 **Registered:** {row['first_seen']}"
-        )
-        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=back_kb())
-
-    elif data == "userinfo":
-        username = f"@{user.username}" if user.username else "---"
-        await query.edit_message_text(
-            f"🆔 **User Info**\n\nID: `{uid}`\nName: {user.full_name or '---'}\nUsername: {username}",
-            parse_mode="Markdown", reply_markup=back_kb()
-        )
-
-    elif data == "referral":
-        me = await context.bot.get_me()
-        link = f"https://t.me/{me.username}?start={uid}"
-        await query.edit_message_text(
-            f"👥 **Refer & Earn**\n\nShare this link to earn tokens:\n{link}\n\n"
-            f"Reward: +{REFERRAL_REWARD} tokens per new user.\nYour Referrals: {referrals(uid)}",
-            parse_mode="Markdown", reply_markup=back_kb(), disable_web_page_preview=True
-        )
-
-    elif data == "settings":
-        row = user_row(uid)
-        if not row: register(uid); row = user_row(uid)
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"🌐 Language: {row['language'].upper()}", callback_data="setlang")],
-            [InlineKeyboardButton(f"🕒 Time zone: {row['timezone']}", callback_data="settz")],
-            [InlineKeyboardButton(f"💱 Currency: {row['currency']}", callback_data="setcur")],
-            [InlineKeyboardButton(f"🔔 Notifications: {'ON' if row['notifications_enabled'] else 'OFF'}", callback_data="toggle")],
-            [InlineKeyboardButton("♻️ Reset settings", callback_data="reset")],
-            [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")],
-        ])
-        await query.edit_message_text("⚙️ **Settings**\nCustomize your bot experience.", parse_mode="Markdown", reply_markup=keyboard)
-
-    elif data == "setlang":
-        await query.edit_message_text("Choose Language:", reply_markup=options([("English", "en"), ("Hindi", "hi"), ("Spanish", "es"), ("Arabic", "ar"), ("French", "fr"), ("Portuguese", "pt")], "lang"))
-    elif data == "settz":
-        await query.edit_message_text("Choose Timezone:", reply_markup=options([("IST", "IST"), ("UTC", "UTC"), ("London", "Europe/London"), ("Dubai", "Asia/Dubai"), ("New York", "America/New_York"), ("Singapore", "Asia/Singapore")], "tz"))
-    elif data == "setcur":
-        await query.edit_message_text("Choose Currency:", reply_markup=options([("INR ₹", "INR"), ("USD $", "USD"), ("EUR €", "EUR"), ("GBP £", "GBP"), ("AED", "AED"), ("CAD", "CAD")], "cur"))
-    
-    elif data.startswith("lang:"):
-        update_pref(uid, "language", data.split(":", 1)[1]); query.data = "settings"; await callbacks(update, context)
-    elif data.startswith("tz:"):
-        update_pref(uid, "timezone", data.split(":", 1)[1]); query.data = "settings"; await callbacks(update, context)
-    elif data.startswith("cur:"):
-        update_pref(uid, "currency", data.split(":", 1)[1]); query.data = "settings"; await callbacks(update, context)
-    elif data == "toggle":
-        row = user_row(uid)
-        update_pref(uid, "notifications_enabled", 0 if row["notifications_enabled"] else 1)
-        query.data = "settings"; await callbacks(update, context)
-    elif data == "reset":
-        update_pref(uid, "language", "en"); update_pref(uid, "timezone", "UTC"); update_pref(uid, "currency", "INR"); update_pref(uid, "notifications_enabled", 1)
-        query.data = "settings"; await callbacks(update, context)
-
-    elif data == "notifications":
-        row = user_row(uid)
-        history = notification_rows(uid)
-        body = "\n\n".join(f"• {item['created_at']}\n{item['message']}" for item in history) if history else "No notifications yet."
-        status = "🟢 Enabled" if row["notifications_enabled"] else "🔴 Disabled"
-        await query.edit_message_text(f"🔔 **Notifications:** {status}\n\n**History:**\n{body}", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Settings", callback_data="settings")], [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]]))
-
-    elif data == "support":
-        await query.edit_message_text(
-            f"🆘 **Help & Support**\n\nContact the developer for assistance.\nSupport ID: @{SUPPORT_USERNAME}\n\n"
-            "⚠️ Never share passwords, bot tokens, or sensitive API keys.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💬 Contact Support", url=f"https://t.me/{SUPPORT_USERNAME}")], [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]])
-        )
-
-    # Admin actions
-    elif data in ("admin", "stats", "apistatus", "broadcasthelp"):
-        if uid not in ADMIN_IDS:
-            await query.edit_message_text("⛔ Admin only.", reply_markup=back_kb())
-            return
-        if data == "admin": await query.edit_message_text(f"🛠 **Admin Dashboard**", parse_mode="Markdown", reply_markup=admin_kb())
-        elif data == "stats": await query.edit_message_text(f"📊 **Statistics**\nRegistered users: {user_count()}", parse_mode="Markdown", reply_markup=admin_kb())
-        elif data == "apistatus":
-            status_url = "🟢 Yes" if AUTHORIZED_API_URL else "🔴 No"
-            status_tok = "🟢 Yes" if AUTHORIZED_API_TOKEN else "🔴 No"
-            await query.edit_message_text(f"📡 **API Status (Admin)**\n\nEndpoint Configured: {status_url}\nToken Configured: {status_tok}", parse_mode="Markdown", reply_markup=admin_kb())
-        elif data == "broadcasthelp":
-            await query.edit_message_text("📣 **Broadcast Help**\n\nUse this command in chat:\n`/broadcast Your announcement`", parse_mode="Markdown", reply_markup=admin_kb())
-
-async def text_handler(update, context):
-    """Handles text input. Future logic for searching will go here."""
-    await update.effective_message.reply_text(
-        "Please select a search type from the Search Tools menu before sending a query, or ensure the API is configured.",
-        reply_markup=home_kb(update.effective_user.id)
-    )
-
-# ============== HEALTH SERVER (FOR RENDER) ==============
-async def health_root(request):
-    return web.Response(text="TelexInform bot is online and running.")
-
-async def health_check(request):
-    return web.json_response({"ok": True, "service": "telexinform", "timestamp": now()})
-
-async def post_init(application):
-    web_app = web.Application()
-    web_app.router.add_get("/", health_root)
-    web_app.router.add_get("/health", health_check)
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    application.bot_data["health_runner"] = runner
-    log.info("Health server started on port %s", PORT)
-
-async def post_shutdown(application):
-    runner = application.bot_data.get("health_runner")
-    if runner: await runner.cleanup()
-
-# ============== START BOT ==============
-def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN missing. Please set it in Render Environment Variables.")
-
-    init_db()
-
-    application = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
-
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", help_cmd))
-    application.add_handler(CommandHandler("ping", ping))
-    application.add_handler(CommandHandler("id", id_cmd))
-    application.add_handler(CommandHandler("referral", referral_cmd))
-    application.add_handler(CommandHandler("admin", admin_cmd))
-    application.add_handler(CommandHandler("stats", stats_cmd))
-    application.add_handler(CommandHandler("broadcast", broadcast_cmd))
-    application.add_handler(CommandHandler("apitest", api_cmd))
-
-    application.add_handler(CallbackQueryHandler(callbacks))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-
-    log.info("Starting TelexInform...")
-    application.run_polling(drop_pending_updates=True)
-
-if __name__ == "__main__":
-    main()
-
+        if not row: register(uid); row = user
