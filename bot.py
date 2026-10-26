@@ -88,15 +88,6 @@ def init_db():
             )
         """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS request_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-
         existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         columns = {
             "referrer_id": "INTEGER",
@@ -180,9 +171,9 @@ def notification_rows(uid):
 def home_kb(uid):
     rows = [
         [InlineKeyboardButton("🔎 Search Tools", callback_data="search"), InlineKeyboardButton("📱 Number Lookup", callback_data="number_lookup")],
-        [InlineKeyboardButton("👥 Refer & Earn", callback_data="referral"), InlineKeyboardButton("👤 My Account", callback_data="account")],
-        [InlineKeyboardButton("⚙️ Settings", callback_data="settings"), InlineKeyboardButton("🔔 Notifications", callback_data="notifications")],
-        [InlineKeyboardButton("🆔 User Info", callback_data="userinfo"), InlineKeyboardButton("🆘 Help & Support", callback_data="support")],
+        [InlineKeyboardButton("🛒 Shop / Premium", callback_data="shop"), InlineKeyboardButton("👤 My Account", callback_data="account")],
+        [InlineKeyboardButton("👥 Refer & Earn", callback_data="referral"), InlineKeyboardButton("⚙️ Settings", callback_data="settings")],
+        [InlineKeyboardButton("🔔 Notifications", callback_data="notifications"), InlineKeyboardButton("🆘 Help & Support", callback_data="support")],
     ]
     if uid in ADMIN_IDS:
         rows.append([InlineKeyboardButton("🛠 Admin Dashboard", callback_data="admin")])
@@ -200,6 +191,23 @@ def search_sections_kb():
 
 def search_back_kb():
     return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Search Menu", callback_data="search")]])
+
+def shop_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⏱ 1 hour", callback_data="buy_1h"), InlineKeyboardButton("📅 1 day", callback_data="buy_1d"), InlineKeyboardButton("🍺 1 week", callback_data="buy_1w")],
+        [InlineKeyboardButton("🌙 1 month", callback_data="buy_1m"), InlineKeyboardButton("🎄 1 year", callback_data="buy_1y"), InlineKeyboardButton("🔥 Forever", callback_data="buy_forever")],
+        [InlineKeyboardButton("🚧 Search depth", callback_data="upg_depth"), InlineKeyboardButton("🪙 Tokens limit", callback_data="upg_tokens"), InlineKeyboardButton("❤️ Token regen", callback_data="upg_regen")],
+        [InlineKeyboardButton("💳 Fill the balance", callback_data="fill_balance")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="home")]
+    ])
+
+def payment_methods_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🇮🇳 UPI (GPay/PhonePe)", callback_data="pay_upi"), InlineKeyboardButton("🔵 Paytm", callback_data="pay_paytm")],
+        [InlineKeyboardButton("🟢 Tether (USDT)", callback_data="pay_usdt"), InlineKeyboardButton("🔴 TRX", callback_data="pay_trx")],
+        [InlineKeyboardButton("⚪️ Litecoin", callback_data="pay_ltc"), InlineKeyboardButton("🟣 Ethereum", callback_data="pay_eth")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="shop")]
+    ])
 
 def back_kb():
     return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]])
@@ -322,13 +330,54 @@ async def broadcast_cmd(update, context):
 # ============== CALLBACK HANDLERS ==============
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     user = query.from_user
     data = query.data or ""
     uid = user.id
+    
+    # Handle payment method clicks (Dummy response for now)
+    if data.startswith("pay_"):
+        await query.answer("Payment gateway abhi link nahi hua hai. Kripya Admin se contact karein.", show_alert=True)
+        return
+
+    await query.answer()
 
     if data == "home":
         await query.edit_message_text("🏠 **TelexInform Dashboard**", parse_mode="Markdown", reply_markup=home_kb(uid))
+        
+    elif data == "shop":
+        row = user_row(uid)
+        if not row: register(uid); row = user_row(uid)
+        
+        balance_usd = row['balance']
+        balance_inr = round(balance_usd * 95)
+        
+        text = (
+            f"👛 **Your balance:** {balance_usd}$ ( {balance_inr} ₹ )\n\n"
+            "💎 **Your subscription time:** There is no subscription\n"
+            "🚧 **Search depth:** 300\n"
+            f"🪙 **Your tokens:** {row['tokens']}/{row['token_capacity']}\n"
+            "❤️ **Tokens regeneration:** 0.1 per second\n\n"
+            "The cost of subscription. It is bought for a while.\n"
+            "0.3$ ( 29 ₹ ) - ⏱ 1 hour\n"
+            "1$ ( 95 ₹ ) - 📅 1 day\n"
+            "3$ ( 285 ₹ ) - 🍺 1 week\n"
+            "5$ ( 476 ₹ ) - 🌙 1 month\n"
+            "30$ ( 2855 ₹ ) - 🎄 1 year\n"
+            "100$ ( 9516 ₹ ) - 🔥 Forever\n\n"
+            "The cost of improvements. They are bought forever.\n"
+            "1$ ( 95 ₹ ) - 🚧 Search depth +100\n"
+            "1$ ( 95 ₹ ) - 🪙 Tokens limit +10 000\n"
+            "1$ ( 95 ₹ ) - ❤️ Token regeneration +0.1"
+        )
+        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=shop_kb())
+
+    # Handle insufficient balance when clicking any shop item or "Fill the balance"
+    elif data.startswith("buy_") or data.startswith("upg_") or data == "fill_balance":
+        await query.edit_message_text(
+            "💸 Not enough money! Burn the balance in one of the ways below.",
+            parse_mode="Markdown",
+            reply_markup=payment_methods_kb()
+        )
 
     elif data == "search":
         await query.edit_message_text(
