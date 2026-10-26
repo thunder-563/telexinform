@@ -1,563 +1,845 @@
 
 import os
-import asyncio
 import sqlite3
 import logging
 from datetime import datetime, timezone
+from contextlib import closing
 
-import aiohttp
 from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
+    MessageHandler,
     ContextTypes,
+    filters,
 )
 
-# =============== CONFIGURATION ===============
+# ============== CONFIGURATION ==============
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-API_TOKEN = os.getenv("LEAK_API_TOKEN", "").strip()
-API_URL = os.getenv("API_URL", "https://leakosintapi.com/").strip()
-DB_FILE = os.getenv("DB_FILE", "bot_users.db")
-PORT = int(os.getenv("PORT", "10000"))
-REFERRAL_REWARD = 50
 
 ADMIN_IDS = {
-    int(value.strip())
-    for value in os.getenv("ADMIN_IDS", "").split(",")
-    if value.strip().isdigit()
+    int(x.strip())
+    for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
 }
 
+SUPPORT_USERNAME = os.getenv(
+    "SUPPORT_USERNAME", "innocent_boy_69"
+).lstrip("@")
+
+DB_FILE = os.getenv("DB_FILE", "bot_users.db")
+PORT = int(os.getenv("PORT", "10000"))
+
+# Optional configuration for an authorized API.
+AUTHORIZED_API_URL = os.getenv("AUTHORIZED_API_URL", "").strip()
+AUTHORIZED_API_TOKEN = os.getenv("AUTHORIZED_API_TOKEN", "").strip()
+
+REFERRAL_REWARD = 50
+
 logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
 )
-logger = logging.getLogger("telexinform")
+log = logging.getLogger("telexinform")
 
 
-# =============== DATABASE ===============
-def db_connect():
-    conn = sqlite3.connect(DB_FILE, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    return conn
+# ============== DATABASE ==============
+def db():
+    connection = sqlite3.connect(DB_FILE, timeout=20)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def now():
+    return datetime.now(timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S UTC"
+    )
 
 
 def init_db():
-    with db_connect() as conn:
+    with closing(db()) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
-                first_seen TEXT NOT NULL
+                first_seen TEXT NOT NULL,
+                referrer_id INTEGER,
+                tokens INTEGER NOT NULL DEFAULT 10000,
+                token_capacity INTEGER NOT NULL DEFAULT 10000,
+                language TEXT NOT NULL DEFAULT 'en',
+                timezone TEXT NOT NULL DEFAULT 'UTC',
+                currency TEXT NOT NULL DEFAULT 'INR',
+                notifications_enabled INTEGER NOT NULL DEFAULT 1,
+                searches_count INTEGER NOT NULL DEFAULT 0,
+                api_requests_count INTEGER NOT NULL DEFAULT 0,
+                file_queries_count INTEGER NOT NULL DEFAULT 0,
+                balance REAL NOT NULL DEFAULT 0,
+                withdrawal_balance REAL NOT NULL DEFAULT 0
             )
         """)
-
-        columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(users)").fetchall()
-        }
-
-        if "tokens" not in columns:
-            conn.execute(
-                "ALTER TABLE users ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0"
-            )
-
-        if "referred_by" not in columns:
-            conn.execute(
-                "ALTER TABLE users ADD COLUMN referred_by INTEGER"
-            )
-
-        if "referral_rewarded" not in columns:
-            conn.execute(
-                "ALTER TABLE users ADD COLUMN "
-                "referral_rewarded INTEGER NOT NULL DEFAULT 0"
-            )
 
         conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_users_referred_by
-            ON users(referred_by)
+            CREATE TABLE IF NOT EXISTS referral_rewards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                referrer_id INTEGER NOT NULL,
+                referred_id INTEGER NOT NULL UNIQUE,
+                reward INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
         """)
 
-    logger.info("Database initialized")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        # Add missing columns when upgrading an older database.
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)")
+        }
+
+        columns = {
+            "referrer_id": "INTEGER",
+            "tokens": "INTEGER NOT NULL DEFAULT 10000",
+            "token_capacity": "INTEGER NOT NULL DEFAULT 10000",
+            "language": "TEXT NOT NULL DEFAULT 'en'",
+            "timezone": "TEXT NOT NULL DEFAULT 'UTC'",
+            "currency": "TEXT NOT NULL DEFAULT 'INR'",
+            "notifications_enabled": "INTEGER NOT NULL DEFAULT 1",
+            "searches_count": "INTEGER NOT NULL DEFAULT 0",
+            "api_requests_count": "INTEGER NOT NULL DEFAULT 0",
+            "file_queries_count": "INTEGER NOT NULL DEFAULT 0",
+            "balance": "REAL NOT NULL DEFAULT 0",
+            "withdrawal_balance": "REAL NOT NULL DEFAULT 0",
+        }
+
+        for name, definition in columns.items():
+            if name not in existing:
+                conn.execute(
+                    f"ALTER TABLE users ADD COLUMN {name} {definition}"
+                )
+
+        conn.commit()
 
 
-def register_user(user_id, referrer_id=None):
-    """
-    Returns (is_new_user, rewarded_referrer_id).
-    A reward is issued only when a user registers for the first time.
-    """
-    now = datetime.now(timezone.utc).isoformat()
-
-    with db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-
+def register(uid, referrer=None):
+    """Register a new user and award a valid referral once."""
+    with closing(db()) as conn:
         existing = conn.execute(
-            "SELECT user_id FROM users WHERE user_id = ?",
-            (user_id,),
+            "SELECT 1 FROM users WHERE user_id = ?",
+            (uid,),
         ).fetchone()
 
         if existing:
-            conn.commit()
             return False, None
 
         valid_referrer = None
 
-        if referrer_id and referrer_id != user_id:
-            referrer = conn.execute(
-                "SELECT user_id FROM users WHERE user_id = ?",
-                (referrer_id,),
+        if (
+            referrer
+            and referrer != uid
+            and conn.execute(
+                "SELECT 1 FROM users WHERE user_id = ?",
+                (referrer,),
             ).fetchone()
-
-            if referrer:
-                valid_referrer = referrer_id
+        ):
+            valid_referrer = referrer
 
         conn.execute(
             """
-            INSERT INTO users
-                (user_id, first_seen, tokens, referred_by, referral_rewarded)
-            VALUES (?, ?, 0, ?, 0)
+            INSERT INTO users (user_id, first_seen, referrer_id)
+            VALUES (?, ?, ?)
             """,
-            (user_id, now, valid_referrer),
+            (uid, now(), valid_referrer),
         )
 
-        rewarded_referrer = None
-
-        if valid_referrer is not None:
+        if valid_referrer:
             conn.execute(
-                "UPDATE users SET tokens = tokens + ? WHERE user_id = ?",
+                """
+                UPDATE users
+                SET tokens = MIN(token_capacity, tokens + ?)
+                WHERE user_id = ?
+                """,
                 (REFERRAL_REWARD, valid_referrer),
             )
 
             conn.execute(
-                "UPDATE users SET referral_rewarded = 1 WHERE user_id = ?",
-                (user_id,),
+                """
+                INSERT OR IGNORE INTO referral_rewards
+                (referrer_id, referred_id, reward, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (valid_referrer, uid, REFERRAL_REWARD, now()),
             )
 
-            rewarded_referrer = valid_referrer
+        conn.commit()
+        return True, valid_referrer
 
+
+def user_row(uid):
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE user_id = ?",
+            (uid,),
+        ).fetchone()
+
+
+def user_count():
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM users"
+        ).fetchone()["n"]
+
+
+def user_ids():
+    with closing(db()) as conn:
+        return [
+            row["user_id"]
+            for row in conn.execute("SELECT user_id FROM users")
+        ]
+
+
+def referrals(uid):
+    with closing(db()) as conn:
+        return conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM referral_rewards
+            WHERE referrer_id = ?
+            """,
+            (uid,),
+        ).fetchone()["n"]
+
+
+def update_pref(uid, field, value):
+    allowed = {
+        "language": {"en", "hi", "es", "ar", "fr", "pt"},
+        "timezone": {
+            "IST",
+            "UTC",
+            "Europe/London",
+            "Asia/Dubai",
+            "America/New_York",
+            "Asia/Singapore",
+        },
+        "currency": {"INR", "USD", "EUR", "GBP", "AED", "CAD"},
+        "notifications_enabled": {0, 1},
+    }
+
+    if field not in allowed or value not in allowed[field]:
+        return
+
+    with closing(db()) as conn:
+        conn.execute(
+            f"UPDATE users SET {field} = ? WHERE user_id = ?",
+            (value, uid),
+        )
         conn.commit()
 
-    return True, rewarded_referrer
 
-
-def save_user(user_id):
-    # Compatibility helper; does not award repeat referrals.
-    register_user(user_id)
-
-
-def get_user_ids():
-    with db_connect() as conn:
-        rows = conn.execute(
-            "SELECT user_id FROM users ORDER BY user_id"
-        ).fetchall()
-        return [row["user_id"] for row in rows]
-
-
-def get_user_count():
-    with db_connect() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) AS total FROM users"
-        ).fetchone()
-        return int(row["total"])
-
-
-def get_user_stats(user_id):
-    with db_connect() as conn:
-        user = conn.execute(
-            "SELECT tokens, referred_by FROM users WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-
-        count = conn.execute(
+def add_notification(uid, message):
+    with closing(db()) as conn:
+        conn.execute(
             """
-            SELECT COUNT(*) AS total
-            FROM users
-            WHERE referred_by = ? AND referral_rewarded = 1
+            INSERT INTO notifications (user_id, message, created_at)
+            VALUES (?, ?, ?)
             """,
-            (user_id,),
-        ).fetchone()["total"]
-
-        return (dict(user) if user else None), int(count)
-
-
-def is_admin(user_id):
-    return user_id in ADMIN_IDS
+            (uid, message[:1000], now()),
+        )
+        conn.commit()
 
 
-# =============== KEYBOARDS ===============
-def main_keyboard(user_id):
+def notification_rows(uid):
+    with closing(db()) as conn:
+        return conn.execute(
+            """
+            SELECT message, created_at FROM notifications
+            WHERE user_id = ?
+            ORDER BY id DESC LIMIT 10
+            """,
+            (uid,),
+        ).fetchall()
+
+
+# ============== USER MENUS ==============
+def home_kb(uid):
     rows = [
         [
             InlineKeyboardButton(
-                "🎁 Referral Dashboard",
-                callback_data="referral",
+                "🔎 Search Tools", callback_data="search"
             ),
-            InlineKeyboardButton("❓ Help", callback_data="help"),
+            InlineKeyboardButton(
+                "👤 My Account", callback_data="account"
+            ),
         ],
         [
-            InlineKeyboardButton("🏓 Ping", callback_data="ping"),
-            InlineKeyboardButton("🆔 My ID", callback_data="myid"),
+            InlineKeyboardButton(
+                "👥 Refer & Earn", callback_data="referral"
+            ),
+            InlineKeyboardButton(
+                "⚙️ Settings", callback_data="settings"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "🔔 Notifications", callback_data="notifications"
+            ),
+            InlineKeyboardButton(
+                "🆔 User Info", callback_data="userinfo"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "🆘 Help & Support", callback_data="support"
+            )
         ],
     ]
 
-    if is_admin(user_id):
+    if uid in ADMIN_IDS:
         rows.append([
-            InlineKeyboardButton("🛠 Admin", callback_data="admin")
+            InlineKeyboardButton(
+                "🛠 Admin Dashboard", callback_data="admin"
+            )
+        ])
+        rows.append([
+            InlineKeyboardButton(
+                "📡 API Status (Admin)", callback_data="apistatus"
+            )
         ])
 
     return InlineKeyboardMarkup(rows)
 
 
-def referral_text(user_id, bot_username):
-    user, referral_count = get_user_stats(user_id)
-
-    if not user:
-        return "Pehle /start bhejo, phir referral link milega."
-
-    link = f"https://t.me/{bot_username}?start={user_id}"
-
-    return (
-        "🎁 *Referral Dashboard*\n\n"
-        f"✅ Successful referrals: *{referral_count}*\n"
-        f"🪙 Your token balance: *{user['tokens']}*\n"
-        f"🎯 Per successful referral: *{REFERRAL_REWARD} tokens*\n\n"
-        "🔗 *Your referral link:*\n"
-        f"`{link}`\n\n"
-        "Reward tab milega jab koi eligible new user is link se "
-        "bot ko pehli baar /start kare.\n"
-        "Existing users, self-referrals aur repeat starts count nahi honge."
-    )
+def back_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
+    ])
 
 
-# =============== START / HELP ===============
+def admin_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Statistics", callback_data="stats")],
+        [InlineKeyboardButton("📡 API Status", callback_data="apistatus")],
+        [InlineKeyboardButton("📣 Broadcast Help", callback_data="broadcasthelp")],
+        [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")],
+    ])
+
+
+def options(items, prefix):
+    rows = []
+    row = []
+
+    for label, value in items:
+        row.append(
+            InlineKeyboardButton(
+                label, callback_data=f"{prefix}:{value}"
+            )
+        )
+
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+
+    if row:
+        rows.append(row)
+
+    rows.append([
+        InlineKeyboardButton("⬅️ Back", callback_data="settings")
+    ])
+
+    return InlineKeyboardMarkup(rows)
+
+
+# ============== COMMANDS ==============
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not update.message:
-        return
-
-    user_id = update.effective_user.id
-    referrer_id = None
+    user = update.effective_user
+    referrer = None
 
     if context.args:
-        arg = context.args[0].strip()
-        if arg.isdigit():
-            referrer_id = int(arg)
+        try:
+            referrer = int(context.args[0])
+        except ValueError:
+            pass
 
-    is_new, rewarded_referrer = register_user(user_id, referrer_id)
+    is_new, credited = register(user.id, referrer)
 
-    if rewarded_referrer:
+    if is_new and credited:
         try:
             await context.bot.send_message(
-                chat_id=rewarded_referrer,
-                text=(
-                    "🎉 Successful referral!\n"
-                    f"+{REFERRAL_REWARD} tokens aapke account mein add hue."
-                ),
+                credited,
+                f"🎉 Referral joined! +{REFERRAL_REWARD} tokens added.",
             )
-        except TelegramError:
-            logger.info(
-                "Could not notify referrer %s",
-                rewarded_referrer,
-            )
+        except Exception:
+            pass
 
-    if is_new:
-        greeting = (
-            f"👋 Welcome, {update.effective_user.first_name}!\n\n"
-            "Bot is ready. Neeche menu se option choose karo.\n\n"
-            f"🎁 Har successful referral par {REFERRAL_REWARD} tokens milte hain."
-        )
-    else:
-        greeting = (
-            f"👋 Welcome back, {update.effective_user.first_name}!\n\n"
-            "Aapka account pehle se registered hai. "
-            "Repeat /start par referral reward nahi milta."
-        )
-
-    await update.message.reply_text(
-        greeting,
-        reply_markup=main_keyboard(user_id),
+    await update.effective_message.reply_text(
+        f"👋 Welcome to TelexInform, {user.first_name or 'User'}!\n\n"
+        "Choose an option below.\n\n"
+        "⚠️ Search is a placeholder for lawful, authorized sources only. "
+        "This bot does not retrieve private leaked personal records.",
+        reply_markup=home_kb(user.id),
     )
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = (
-        "📚 *Bot Help*\n\n"
-        "/start — Bot start karo\n"
-        "/help — Help aur commands\n"
-        "/ping — Bot status check\n"
-        "/id — Apni Telegram ID\n"
-        "/referral — Referral link aur token balance\n"
-        "/admin — Admin menu\n"
-        "/stats — User/referral statistics (admin)\n"
-        "/broadcast MESSAGE — Users ko message (admin)\n"
-        "/apitest — API connectivity test (admin)\n\n"
-        f"Referral reward: *{REFERRAL_REWARD} tokens* per eligible new user."
+async def help_cmd(update, context):
+    await update.effective_message.reply_text(
+        "📘 TelexInform Commands\n\n"
+        "/start — Main menu\n"
+        "/help — Help\n"
+        "/ping — Test bot\n"
+        "/id — Telegram ID\n"
+        "/referral — Referral link\n"
+        "/admin — Admin dashboard\n"
+        "/stats — Admin statistics\n"
+        "/broadcast Your message — Admin announcement\n"
+        "/apitest — Admin API configuration status\n\n"
+        "Tap Help & Support for assistance.",
+        reply_markup=home_kb(update.effective_user.id),
     )
 
-    if update.message:
-        await update.message.reply_text(message, parse_mode="Markdown")
+
+async def ping(update, context):
+    await update.effective_message.reply_text(
+        "🏓 Pong! Bot is running."
+    )
 
 
-async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message:
-        await update.message.reply_text("🏓 Pong! Bot is running.")
+async def id_cmd(update, context):
+    await update.effective_message.reply_text(
+        f"🆔 Telegram ID: {update.effective_user.id}"
+    )
 
 
-async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user and update.message:
-        await update.message.reply_text(
-            f"🆔 Your Telegram ID: `{update.effective_user.id}`",
-            parse_mode="Markdown",
-        )
+async def referral_cmd(update, context):
+    await referral_message(
+        update.effective_message,
+        context,
+        update.effective_user.id,
+    )
 
 
-async def referral_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    if not update.effective_user or not update.message:
-        return
-
+async def referral_message(message, context, uid):
     me = await context.bot.get_me()
+    link = f"https://t.me/{me.username}?start={uid}"
 
-    await update.message.reply_text(
-        referral_text(update.effective_user.id, me.username or ""),
-        parse_mode="Markdown",
+    await message.reply_text(
+        "👥 Refer & Earn\n\n"
+        f"Your link:\n{link}\n\n"
+        f"Reward: {REFERRAL_REWARD} tokens per eligible new user.\n"
+        f"Successful referrals: {referrals(uid)}\n\n"
+        "Self-referrals and duplicate rewards are blocked. "
+        "The referrer must already be registered.",
+        reply_markup=back_kb(),
         disable_web_page_preview=True,
     )
 
 
-# =============== ADMIN COMMANDS ===============
-async def admin_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    if not update.effective_user or not update.message:
+async def admin_cmd(update, context):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.effective_message.reply_text("⛔ Admin only.")
         return
 
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ This command is for admins only.")
-        return
-
-    await update.message.reply_text(
-        "🛠 *Admin Menu*\n\n"
-        f"Registered users: `{get_user_count()}`\n\n"
-        "/stats — Bot statistics\n"
-        "/broadcast MESSAGE — Broadcast message\n"
-        "/apitest — API connectivity test",
-        parse_mode="Markdown",
+    await update.effective_message.reply_text(
+        f"🛠 Admin Dashboard\nRegistered users: {user_count()}",
+        reply_markup=admin_kb(),
     )
 
 
-async def stats_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    if not update.effective_user or not update.message:
+async def stats_cmd(update, context):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.effective_message.reply_text("⛔ Admin only.")
         return
 
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Admins only.")
-        return
-
-    with db_connect() as conn:
-        total_tokens = conn.execute(
-            "SELECT COALESCE(SUM(tokens), 0) AS total FROM users"
-        ).fetchone()["total"]
-
-        referral_total = conn.execute(
-            "SELECT COUNT(*) AS total FROM users WHERE referral_rewarded = 1"
-        ).fetchone()["total"]
-
-    await update.message.reply_text(
-        "📊 *Bot Statistics*\n\n"
-        f"Registered users: `{get_user_count()}`\n"
-        f"Successful referrals: `{referral_total}`\n"
-        f"Total tokens credited: `{total_tokens}`",
-        parse_mode="Markdown",
+    await update.effective_message.reply_text(
+        f"📊 Registered users: {user_count()}"
     )
 
 
-async def broadcast(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    if not update.effective_user or not update.message:
+async def api_cmd(update, context):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.effective_message.reply_text("⛔ Admin only.")
         return
 
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Admins only.")
+    await update.effective_message.reply_text(
+        "📡 API Configuration Status\n"
+        f"Endpoint configured: {'Yes' if AUTHORIZED_API_URL else 'No'}\n"
+        f"Token configured: {'Yes' if AUTHORIZED_API_TOKEN else 'No'}\n\n"
+        "This checks configuration only. It does not query private records."
+    )
+
+
+async def broadcast_cmd(update, context):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.effective_message.reply_text("⛔ Admin only.")
         return
 
-    message = " ".join(context.args).strip()
-
-    if not message:
-        await update.message.reply_text(
-            "Usage: /broadcast Your message here"
+    if not context.args:
+        await update.effective_message.reply_text(
+            "Usage: /broadcast Your announcement"
         )
         return
 
-    user_ids = get_user_ids()
+    message = " ".join(context.args)
     sent = 0
     failed = 0
 
-    status = await update.message.reply_text(
-        f"📣 Starting broadcast to {len(user_ids)} users..."
-    )
-
-    for user_id in user_ids:
+    for uid in user_ids():
         try:
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=message,
-            )
-            sent += 1
-        except TelegramError:
+            row = user_row(uid)
+
+            if row and row["notifications_enabled"]:
+                await context.bot.send_message(
+                    uid, "📢 Announcement\n\n" + message
+                )
+                add_notification(uid, message)
+                sent += 1
+        except Exception:
             failed += 1
 
-        # Async delay avoids blocking the bot's event loop.
-        await asyncio.sleep(0.04)
-
-    await status.edit_text(
-        f"✅ Broadcast complete.\nSent: {sent}\nFailed: {failed}"
+    await update.effective_message.reply_text(
+        f"Broadcast finished.\nSent: {sent}\nFailed: {failed}"
     )
 
 
-async def apitest(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    if not update.effective_user or not update.message:
-        return
+# ============== ACCOUNT & SETTINGS ==============
+async def account(query, user):
+    row = user_row(user.id)
 
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Admins only.")
-        return
+    if not row:
+        register(user.id)
+        row = user_row(user.id)
 
-    if not API_TOKEN:
-        await update.message.reply_text(
-            "⚠️ LEAK_API_TOKEN Render Environment Variables mein set nahi hai."
-        )
-        return
+    nickname = f"@{user.username}" if user.username else "---"
 
-    payload = {
-        "token": API_TOKEN,
-        "request": "test",
-        "limit": 1,
-        "lang": "en",
-    }
+    text = (
+        "👤 MY ACCOUNT\n\n"
+        f"🆔 ID: {user.id}\n"
+        f"👤 Name: {user.full_name or '---'}\n"
+        f"👤 Nickname: {nickname}\n"
+        "💎 Subscription time: There is no subscription\n"
+        f"🪙 Tokens: {row['tokens']} / {row['token_capacity']}\n"
+        "❤️ Token regeneration: 0.1 per second (display only)\n"
+        "🚧 Search depth: 300 (display only)\n"
+        f"📊 Stream of requests: {row['searches_count']}\n"
+        f"⚙️ Number of requests for API: {row['api_requests_count']}\n"
+        f"📝 Number of queries through files: {row['file_queries_count']}\n"
+        f"💵 Balance: {row['balance']:.2f} {row['currency']}\n"
+        f"💳 Remedies for withdrawal: "
+        f"{row['withdrawal_balance']:.2f} {row['currency']}\n"
+        f"👥 Referrals: {referrals(user.id)}\n"
+        "🪞 Mirror users: 0\n"
+        f"🇺🇸 Language: {row['language']}\n"
+        f"⌚ Time zone: {row['timezone']}\n"
+        f"📅 The date of registration: {row['first_seen']}"
+    )
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=15)
-
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(API_URL, json=payload) as response:
-                body = await response.text()
-
-                # Avoid sending potentially sensitive or oversized responses.
-                preview = body[:500]
-
-                await update.message.reply_text(
-                    f"API HTTP status: {response.status}\n"
-                    f"Response preview:\n{preview}"
-                )
-
-    except (aiohttp.ClientError, TimeoutError) as exc:
-        logger.warning("API test failed: %s", exc)
-        await update.message.reply_text(
-            "❌ API request failed. Check URL, token and service logs."
-        )
+    await query.edit_message_text(text, reply_markup=back_kb())
 
 
-# =============== BUTTON CALLBACKS ===============
-async def button_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def settings(query, uid):
+    row = user_row(uid)
+
+    if not row:
+        register(uid)
+        row = user_row(uid)
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            f"🌐 Language: {row['language']}", callback_data="setlang"
+        )],
+        [InlineKeyboardButton(
+            f"🕒 Time zone: {row['timezone']}", callback_data="settz"
+        )],
+        [InlineKeyboardButton(
+            f"💱 Currency: {row['currency']}", callback_data="setcur"
+        )],
+        [InlineKeyboardButton(
+            f"🔔 Notifications: "
+            f"{'ON' if row['notifications_enabled'] else 'OFF'}",
+            callback_data="toggle",
+        )],
+        [InlineKeyboardButton(
+            "♻️ Reset settings", callback_data="reset"
+        )],
+        [InlineKeyboardButton(
+            "⬅️ Main Menu", callback_data="home"
+        )],
+    ])
+
+    await query.edit_message_text(
+        "⚙️ USER SETTINGS\n\n"
+        "Choose a preference below.\n\n"
+        "Language is saved as a preference; full translation of every "
+        "message is not implemented yet. Currency is display-only, "
+        "not live exchange-rate conversion.",
+        reply_markup=keyboard,
+    )
+
+
+async def support(query):
+    await query.edit_message_text(
+        f"🆘 Help & Support\n\n"
+        f"Contact @{SUPPORT_USERNAME}\n\n"
+        "Never send passwords, bot tokens, or sensitive personal data.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                "💬 Contact Support",
+                url=f"https://t.me/{SUPPORT_USERNAME}",
+            )],
+            [InlineKeyboardButton(
+                "⬅️ Main Menu", callback_data="home"
+            )],
+        ]),
+    )
+
+
+# ============== BUTTON HANDLER ==============
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-
-    if not query or not query.from_user:
-        return
-
     await query.answer()
-    data = query.data
 
-    if data == "help":
-        await query.message.reply_text(
-            "Commands: /start, /help, /ping, /id, /referral\n"
-            "Admin: /admin, /stats, /broadcast, /apitest"
+    user = query.from_user
+    data = query.data or ""
+
+    if data == "home":
+        await query.edit_message_text(
+            "🏠 TelexInform Main Menu",
+            reply_markup=home_kb(user.id),
         )
 
-    elif data == "ping":
-        await query.message.reply_text("🏓 Pong! Bot is running.")
+    elif data == "search":
+        await query.edit_message_text(
+            "🔎 Search Tools\n\n"
+            "No search API is enabled in this build. Only connect a "
+            "lawful, authorized data source. Private leaked personal-record "
+            "lookup is not provided.",
+            reply_markup=back_kb(),
+        )
 
-    elif data == "myid":
-        await query.message.reply_text(
-            f"🆔 Your Telegram ID: {query.from_user.id}"
+    elif data == "account":
+        await account(query, user)
+
+    elif data == "userinfo":
+        username = f"@{user.username}" if user.username else "---"
+        await query.edit_message_text(
+            f"🆔 User Info\n\n"
+            f"ID: {user.id}\n"
+            f"Name: {user.full_name or '---'}\n"
+            f"Username: {username}",
+            reply_markup=back_kb(),
         )
 
     elif data == "referral":
         me = await context.bot.get_me()
+        link = f"https://t.me/{me.username}?start={user.id}"
 
-        await query.message.reply_text(
-            referral_text(query.from_user.id, me.username or ""),
-            parse_mode="Markdown",
+        await query.edit_message_text(
+            "👥 Refer & Earn\n\n"
+            f"Your link:\n{link}\n\n"
+            f"Reward: +{REFERRAL_REWARD} tokens per eligible new user.\n"
+            f"Successful referrals: {referrals(user.id)}",
+            reply_markup=back_kb(),
             disable_web_page_preview=True,
         )
 
-    elif data == "admin":
-        if not is_admin(query.from_user.id):
-            await query.message.reply_text("⛔ Admins only.")
-        else:
-            await query.message.reply_text(
-                f"🛠 Admin menu\nRegistered users: {get_user_count()}\n"
-                "Use /stats, /broadcast MESSAGE, /apitest"
+    elif data == "settings":
+        await settings(query, user.id)
+
+    elif data == "setlang":
+        await query.edit_message_text(
+            "Choose language:",
+            reply_markup=options([
+                ("English", "en"),
+                ("Hindi", "hi"),
+                ("Spanish", "es"),
+                ("Arabic", "ar"),
+                ("French", "fr"),
+                ("Portuguese", "pt"),
+            ], "lang"),
+        )
+
+    elif data == "settz":
+        await query.edit_message_text(
+            "Choose time zone:",
+            reply_markup=options([
+                ("IST", "IST"),
+                ("UTC", "UTC"),
+                ("London", "Europe/London"),
+                ("Dubai", "Asia/Dubai"),
+                ("New York", "America/New_York"),
+                ("Singapore", "Asia/Singapore"),
+            ], "tz"),
+        )
+
+    elif data == "setcur":
+        await query.edit_message_text(
+            "Choose currency:",
+            reply_markup=options([
+                ("INR ₹", "INR"),
+                ("USD $", "USD"),
+                ("EUR €", "EUR"),
+                ("GBP £", "GBP"),
+                ("AED", "AED"),
+                ("CAD", "CAD"),
+            ], "cur"),
+        )
+
+    elif data.startswith("lang:"):
+        update_pref(user.id, "language", data.split(":", 1)[1])
+        await settings(query, user.id)
+
+    elif data.startswith("tz:"):
+        update_pref(user.id, "timezone", data.split(":", 1)[1])
+        await settings(query, user.id)
+
+    elif data.startswith("cur:"):
+        update_pref(user.id, "currency", data.split(":", 1)[1])
+        await settings(query, user.id)
+
+    elif data == "toggle":
+        row = user_row(user.id)
+        new_value = 0 if row["notifications_enabled"] else 1
+        update_pref(user.id, "notifications_enabled", new_value)
+        await settings(query, user.id)
+
+    elif data == "reset":
+        update_pref(user.id, "language", "en")
+        update_pref(user.id, "timezone", "UTC")
+        update_pref(user.id, "currency", "INR")
+        update_pref(user.id, "notifications_enabled", 1)
+        await settings(query, user.id)
+
+    elif data == "notifications":
+        row = user_row(user.id)
+        history = notification_rows(user.id)
+
+        body = (
+            "\n\n".join(
+                f"• {item['created_at']}\n{item['message']}"
+                for item in history
+            )
+            if history
+            else "No notification history yet."
+        )
+
+        status = (
+            "Enabled" if row["notifications_enabled"] else "Disabled"
+        )
+
+        await query.edit_message_text(
+            f"🔔 Notifications: {status}\n\nRecent history:\n{body}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    "⚙️ Settings", callback_data="settings"
+                )],
+                [InlineKeyboardButton(
+                    "⬅️ Main Menu", callback_data="home"
+                )],
+            ]),
+        )
+
+    elif data == "support":
+        await support(query)
+
+    elif data in ("admin", "stats", "apistatus", "broadcasthelp"):
+        if user.id not in ADMIN_IDS:
+            await query.edit_message_text(
+                "⛔ Admin only.",
+                reply_markup=back_kb(),
+            )
+            return
+
+        if data == "admin":
+            await query.edit_message_text(
+                f"🛠 Admin Dashboard\nRegistered users: {user_count()}",
+                reply_markup=admin_kb(),
+            )
+
+        elif data == "stats":
+            await query.edit_message_text(
+                f"📊 Registered users: {user_count()}",
+                reply_markup=admin_kb(),
+            )
+
+        elif data == "apistatus":
+            await query.edit_message_text(
+                "📡 API Status (Admin)\n\n"
+                f"Endpoint configured: "
+                f"{'Yes' if AUTHORIZED_API_URL else 'No'}\n"
+                f"Token configured: "
+                f"{'Yes' if AUTHORIZED_API_TOKEN else 'No'}\n\n"
+                "This checks configuration only.",
+                reply_markup=admin_kb(),
+            )
+
+        elif data == "broadcasthelp":
+            await query.edit_message_text(
+                "📣 Broadcast\n\n"
+                "Use command:\n/broadcast Your announcement",
+                reply_markup=admin_kb(),
             )
 
 
-# =============== HEALTH SERVER ===============
-async def health(request: web.Request):
+async def text_handler(update, context):
+    await update.effective_message.reply_text(
+        "Please use the menu buttons. Search is limited to lawful, "
+        "authorized sources.",
+        reply_markup=home_kb(update.effective_user.id),
+    )
+
+
+# ============== RENDER HEALTH SERVER ==============
+async def health_root(request):
+    return web.Response(text="TelexInform bot is running.")
+
+
+async def health_check(request):
     return web.json_response({
-        "status": "ok",
+        "ok": True,
         "service": "telexinform",
-        "users": get_user_count(),
     })
 
 
-async def on_startup(app: Application):
-    init_db()
-
+async def post_init(application):
     web_app = web.Application()
-    web_app.router.add_get("/", health)
-    web_app.router.add_get("/health", health)
+    web_app.router.add_get("/", health_root)
+    web_app.router.add_get("/health", health_check)
 
     runner = web.AppRunner(web_app)
     await runner.setup()
 
-    site = web.TCPSite(
-        runner,
-        host="0.0.0.0",
-        port=PORT,
-    )
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
-    app.bot_data["health_runner"] = runner
-    logger.info("Health server listening on port %s", PORT)
+    application.bot_data["health_runner"] = runner
+    log.info("Health server started on port %s", PORT)
 
 
-async def on_shutdown(app: Application):
-    runner = app.bot_data.get("health_runner")
-
+async def post_shutdown(application):
+    runner = application.bot_data.get("health_runner")
     if runner:
         await runner.cleanup()
 
 
-# =============== MAIN ===============
+# ============== START BOT ==============
 def main():
     if not BOT_TOKEN:
         raise RuntimeError(
-            "BOT_TOKEN missing. Set BOT_TOKEN in Render Environment Variables."
+            "BOT_TOKEN missing. Set it in environment variables."
         )
 
     init_db()
@@ -565,24 +847,28 @@ def main():
     application = (
         Application.builder()
         .token(BOT_TOKEN)
-        .post_init(on_startup)
-        .post_shutdown(on_shutdown)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
     application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("help", help_cmd))
     application.add_handler(CommandHandler("ping", ping))
-    application.add_handler(CommandHandler("id", my_id))
-    application.add_handler(CommandHandler("referral", referral_command))
-    application.add_handler(CommandHandler("admin", admin_command))
-    application.add_handler(CommandHandler("stats", stats_command))
-    application.add_handler(CommandHandler("broadcast", broadcast))
-    application.add_handler(CommandHandler("apitest", apitest))
-    application.add_handler(CallbackQueryHandler(button_handler))
+    application.add_handler(CommandHandler("id", id_cmd))
+    application.add_handler(CommandHandler("referral", referral_cmd))
+    application.add_handler(CommandHandler("admin", admin_cmd))
+    application.add_handler(CommandHandler("stats", stats_cmd))
+    application.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    application.add_handler(CommandHandler("apitest", api_cmd))
 
-    logger.info("Starting Telegram bot polling")
-    application.run_polling(drop_pending_updates=False)
+    application.add_handler(CallbackQueryHandler(callbacks))
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler)
+    )
+
+    log.info("Starting TelexInform...")
+    application.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
