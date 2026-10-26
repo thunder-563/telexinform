@@ -557,4 +557,303 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with closing(db()) as conn:
                 conn.execute("UPDATE users SET tokens = tokens + 10, last_daily_bonus = ? WHERE user_id = ?", (now(), uid))
                 conn.commit()
-            await query.answer("🎁 Daily Bonus Claim
+            await query.answer("🎁 Daily Bonus Claimed! +10 Tokens.", show_alert=True)
+            return await query.edit_message_text("🏠 **TelexInform Dashboard**", parse_mode="Markdown", reply_markup=home_kb(uid))
+        else:
+            return await query.answer("⏳ You have already claimed today. Come back tomorrow!", show_alert=True)
+
+    elif data == "promo_info":
+        return await query.answer("Send /redeem <code_name> in chat to claim vouchers!", show_alert=True)
+
+    elif data == "leaderboard":
+        with closing(db()) as conn:
+            top_users = conn.execute("SELECT referrer_id, COUNT(*) as refs FROM referral_rewards GROUP BY referrer_id ORDER BY refs DESC LIMIT 10").fetchall()
+        lb_text = "🏆 **Top 10 Referrals**\n\n"
+        if not top_users: lb_text += "No referrals yet."
+        else:
+            for i, r in enumerate(top_users, 1):
+                lb_text += f"{i}. User ID `{r['referrer_id']}` : {r['refs']} invites\n"
+        return await query.edit_message_text(lb_text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
+
+    elif data == "my_history":
+        row = user_row(uid)
+        if row['incognito_mode'] == 1:
+            text = "👻 **Incognito Mode is ON.**\n\nYour search history is hidden from this screen to protect your privacy."
+        else:
+            with closing(db()) as conn:
+                history = conn.execute("SELECT action, query_text, created_at FROM request_logs WHERE user_id = ? AND action='text_search' ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+            text = "📜 **Your Recent Search History**\n*(Last 10 queries)*\n\n"
+            if not history: text += "No history found."
+            else:
+                for h in history: text += f"• `{h['query_text']}` ({h['created_at'].split(' ')[0]})\n"
+        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="account")]]))
+
+    elif data == "bot_status":
+        with closing(db()) as conn:
+            tot_users = conn.execute("SELECT COUNT(*) as c FROM users").fetchone()['c']
+            tot_searches = conn.execute("SELECT COUNT(*) as c FROM request_logs WHERE action='text_search'").fetchone()['c']
+        text = f"🌐 **Live Bot Status**\n\n👥 **Total Users:** {tot_users}\n🔍 **Total Searches Performed:** {tot_searches}\n✅ **System:** Online & Secure"
+        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]]))
+
+    elif data == "faq" or data == "give_sub":
+        return await query.answer("This feature is handled manually by Admin.", show_alert=True)
+
+    elif data == "alert_me":
+        return await query.answer("🔔 Alert Saved! You will be notified if data appears.", show_alert=True)
+
+    elif data == "home":
+        USER_STATE.pop(uid, None)
+        await query.answer()
+        return await query.edit_message_text("🏠 **TelexInform Dashboard**", parse_mode="Markdown", reply_markup=home_kb(uid))
+
+    elif data == "ext_menu":
+        await query.answer()
+        return await query.edit_message_text("🗄 **Menu Options**", parse_mode="Markdown", reply_markup=ext_menu_kb())
+
+    elif data == "search":
+        await query.answer()
+        return await query.edit_message_text("🔎 **Search Tools**\nSelect search type:", parse_mode="Markdown", reply_markup=search_sections_kb())
+
+    elif data.startswith("sec_"):
+        await query.answer()
+        return await query.edit_message_text(f"Selected category: {data}\n*Send your query in chat.*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="search")]]))
+
+    elif data == "shop":
+        await query.answer()
+        row = user_row(uid)
+        if not row: register(uid); row = user_row(uid)
+        balance_usd = row['balance']
+        balance_inr = round(balance_usd * 95)
+        text = (
+            f"👛 **Your balance:** {balance_usd}$ ( {balance_inr} ₹ )\n\n"
+            "💎 **Subscription:** Free Tier\n"
+            "🚧 **Search depth:** 300\n"
+            f"🪙 **Tokens:** {row['tokens']}/{row['token_capacity']}\n"
+            "❤️ **Tokens regeneration:** 0.1 per second\n\n"
+            "The cost of subscription:\n"
+            "0.3$ ( 29 ₹ ) - ⏱ 1 hour\n1$ ( 95 ₹ ) - 📅 1 day\n3$ ( 285 ₹ ) - 🍺 1 week\n"
+            "5$ ( 476 ₹ ) - 🌙 1 month\n30$ ( 2855 ₹ ) - 🎄 1 year\n100$ ( 9516 ₹ ) - 🔥 Forever"
+        )
+        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=shop_kb())
+
+    elif data.startswith("buy_") or data.startswith("upg_") or data == "fill_balance":
+        await query.answer()
+        return await query.edit_message_text("💸 Not enough money! Burn the balance in one of the ways below.", parse_mode="Markdown", reply_markup=payment_methods_kb())
+
+    elif data == "account":
+        await query.answer()
+        row = user_row(uid)
+        if not row: register(uid); row = user_row(uid)
+        badge = get_badge(row['searches_count'])
+        text = (
+            f"👤 **MY ACCOUNT** {badge}\n\n"
+            f"🆔 **Telegram ID:** `{uid}`\n"
+            f"🪙 **Tokens:** {row['tokens']}\n"
+            f"💵 **Balance:** {row['balance']:.2f}\n"
+            f"📊 **Searches Done:** {row['searches_count']}\n"
+            f"👥 **Referrals:** {referrals(uid)}\n"
+        )
+        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📜 My Search History", callback_data="my_history")], [InlineKeyboardButton("⬅️ Back to Menu", callback_data="ext_menu")]]))
+
+    elif data == "userinfo":
+        await query.answer()
+        user_name = f"@{query.from_user.username}" if query.from_user.username else "---"
+        text = f"🆔 **User Info**\n\nID: `{uid}`\nName: {query.from_user.full_name}\nUsername: {user_name}"
+        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
+
+    elif data == "notifications":
+        await query.answer()
+        row = user_row(uid)
+        history = notification_rows(uid)
+        body = "\n\n".join(f"• {item['created_at']}\n{item['message']}" for item in history) if history else "No notifications yet."
+        status = "🟢 Enabled" if row['notifications_enabled'] else "🔴 Disabled"
+        return await query.edit_message_text(f"🔔 **Notifications:** {status}\n\n**History:**\n{body}", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Settings", callback_data="settings")], [InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
+
+    elif data == "referral":
+        await query.answer()
+        me = await context.bot.get_me()
+        refs = referrals(uid)
+        text = (
+            f"👥 **Refer & Earn Milestones**\n\n"
+            f"🔗 Link: `https://t.me/{me.username}?start={uid}`\n\n"
+            f"Your Invites: {refs}\n\n"
+            "🎯 **Milestones:**\n• 5 Invites = +500 Tokens\n• 10 Invites = 1 Week VIP\n"
+        )
+        return await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
+
+    elif data == "number_lookup":
+        await query.answer()
+        msg = "📱 **Number Lookup Active**\n\nTo search, please reply with the number." if AUTHORIZED_API_URL else "📱 **Number Lookup**\n\nAPI endpoint is currently not configured by the admin."
+        return await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="ext_menu")]]))
+
+    elif data == "settings":
+        await query.answer()
+        row = user_row(uid)
+        if not row: register(uid); row = user_row(uid)
+        incognito_stat = "ON 👻" if row['incognito_mode'] == 1 else "OFF"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"🌐 Lang: {row['language'].upper()}", callback_data="home"), InlineKeyboardButton(f"🔔 Notif: {'ON' if row['notifications_enabled'] else 'OFF'}", callback_data="toggle_notif")],
+            [InlineKeyboardButton(f"👻 Incognito Mode: {incognito_stat}", callback_data="toggle_incognito")],
+            [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
+        ])
+        return await query.edit_message_text("⚙️ **Settings**\nCustomize your bot experience.", parse_mode="Markdown", reply_markup=kb)
+
+    elif data == "toggle_incognito":
+        await query.answer()
+        row = user_row(uid)
+        update_pref(uid, "incognito_mode", 0 if row['incognito_mode'] == 1 else 1)
+        query.data = "settings"
+        return await callbacks(update, context)
+
+    elif data == "toggle_notif":
+        await query.answer()
+        row = user_row(uid)
+        update_pref(uid, "notifications_enabled", 0 if row['notifications_enabled'] == 1 else 1)
+        query.data = "settings"
+        return await callbacks(update, context)
+
+    # --- ADMIN CALLBACK ACTIONS ---
+    elif data in ("admin", "stats", "apistatus", "admin_maintenance", "admin_backup"):
+        if uid not in ADMIN_IDS: return await query.answer("Admin only.", show_alert=True)
+        await query.answer()
+        if data == "admin":
+            return await query.edit_message_text("🛠 **Admin Dashboard**", parse_mode="Markdown", reply_markup=admin_kb())
+        elif data == "stats":
+            return await query.edit_message_text(f"📊 **Statistics**\nTotal Registered Users: {user_count()}", parse_mode="Markdown", reply_markup=admin_kb())
+        elif data == "apistatus":
+            status_url = "🟢 Yes" if AUTHORIZED_API_URL else "🔴 No"
+            status_tok = "🟢 Yes" if AUTHORIZED_API_TOKEN else "🔴 No"
+            return await query.edit_message_text(f"📡 **API Status**\nEndpoint: {status_url}\nToken: {status_tok}", parse_mode="Markdown", reply_markup=admin_kb())
+        elif data == "admin_maintenance":
+            current = get_setting('maintenance_mode', '0')
+            new_s = '1' if current == '0' else '0'
+            set_setting('maintenance_mode', new_s)
+            return await query.edit_message_text(f"🛠 Maintenance mode toggled to: {'ON' if new_s=='1' else 'OFF'}", parse_mode="Markdown", reply_markup=admin_kb())
+        elif data == "admin_backup":
+            await query.message.reply_text("📦 Backup requested...")
+            try:
+                with open(DB_FILE, "rb") as f:
+                    await query.message.reply_document(document=f, filename="bot_users_backup.db", caption=f"Backup - {now()}")
+            except Exception as e:
+                await query.message.reply_text(f"Error: {e}")
+
+    await query.answer()
+
+# Handles both Texts and Photos (for payments)
+async def general_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await check_maintenance_and_ban(update): return
+    uid = update.effective_user.id
+    state = USER_STATE.get(uid)
+
+    # Support Ticket Mode
+    if state == "SUPPORT_TICKET":
+        query_text = update.message.text or "Sent a photo/document."
+        USER_STATE.pop(uid, None) # Clear state
+        
+        # Send to admins
+        for admin in ADMIN_IDS:
+            try:
+                await context.bot.send_message(admin, f"🆘 **New Support Ticket**\nFrom ID: `{uid}`\nName: {update.effective_user.full_name}\n\nMessage: {query_text}", parse_mode="Markdown")
+            except: pass
+            
+        await update.effective_message.reply_text("✅ The technical support mode is turned off. Your request has been sent to the admin. Go to the menu: /start")
+        return
+
+    # Payment Approval Mode
+    elif state and state.startswith("PAYMENT_"):
+        USER_STATE.pop(uid, None) # Clear state
+        method = state.split("_")[1]
+        proof_text = update.message.text or "Sent a photo (Screenshot)."
+        
+        for admin in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    admin, 
+                    f"💳 **New Payment Request ({method})**\nFrom ID: `{uid}`\nProof: {proof_text}\n\n*Use `/addbalance {uid} <amount>` to approve.*", 
+                    parse_mode="Markdown"
+                )
+            except: pass
+            
+        await update.effective_message.reply_text("✅ Payment proof sent to Admin for verification. Please wait for approval.\n\nGo to Menu: /start")
+        return
+
+    # Normal Search Mode
+    query_text = update.message.text
+    if not query_text: return
+    
+    log_search(uid, "text_search", query_text)
+    msg = f"🔍 Searching for `{query_text}`...\n\n❌ Data not found in public records."
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔔 Alert Me (When Found)", callback_data="alert_me")],
+        [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
+    ])
+    await update.effective_message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
+
+# ============== HEALTH SERVER (FOR RENDER) ==============
+async def health_root(request):
+    return web.Response(text="TelexInform bot is online and running.")
+
+async def health_check(request):
+    return web.json_response({"ok": True, "service": "telexinform", "timestamp": now()})
+
+async def post_init(application):
+    web_app = web.Application()
+    web_app.router.add_get("/", health_root)
+    web_app.router.add_get("/health", health_check)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    application.bot_data["health_runner"] = runner
+    log.info("Health server started on port %s", PORT)
+
+async def post_shutdown(application):
+    runner = application.bot_data.get("health_runner")
+    if runner: await runner.cleanup()
+
+# ============== START BOT ==============
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN missing. Please set it in Render Environment Variables.")
+
+    init_db()
+
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+
+    # User Commands
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_cmd))
+    application.add_handler(CommandHandler("ping", ping))
+    application.add_handler(CommandHandler("id", id_cmd))
+    application.add_handler(CommandHandler("referral", referral_cmd))
+    application.add_handler(CommandHandler("redeem", redeem_cmd))
+    
+    # Admin Commands
+    application.add_handler(CommandHandler("admin", admin_cmd))
+    application.add_handler(CommandHandler("check", check_user_cmd))
+    application.add_handler(CommandHandler("addbalance", addbalance_cmd))
+    application.add_handler(CommandHandler("ban", ban_cmd))
+    application.add_handler(CommandHandler("unban", unban_cmd))
+    application.add_handler(CommandHandler("maintenance", maintenance_cmd))
+    application.add_handler(CommandHandler("backup", backup_cmd))
+    application.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    application.add_handler(CommandHandler("stats", stats_cmd))
+    application.add_handler(CommandHandler("apitest", api_cmd))
+    application.add_handler(CommandHandler("createpromo", createpromo_cmd))
+    application.add_handler(CommandHandler("reply", reply_ticket_cmd))
+
+    # Handlers
+    application.add_handler(CallbackQueryHandler(callbacks))
+    application.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, general_message_handler))
+
+    log.info("Starting TelexInform Master Build with FULL Features...")
+    application.run_polling(drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()
