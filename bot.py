@@ -1,11 +1,17 @@
+
 import os
 import asyncio
 import logging
 from contextlib import suppress
 
 from aiohttp import web
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -18,64 +24,123 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", "10000"))
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def main_menu():
+    keyboard = [
+        [
+            InlineKeyboardButton("📚 Help", callback_data="help"),
+            InlineKeyboardButton("ℹ️ About", callback_data="about"),
+        ],
+        [
+            InlineKeyboardButton("📞 Contact", callback_data="contact"),
+            InlineKeyboardButton("🔄 Ping", callback_data="ping"),
+        ],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_message:
         await update.effective_message.reply_text(
-            "Hello! Bot is online. Use /help to see commands."
+            "👋 Welcome!\n\n"
+            "Your bot is online. Choose an option below:",
+            reply_markup=main_menu(),
         )
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_message:
         await update.effective_message.reply_text(
-            "Available commands:\\n"
-            "/start - Start the bot\\n"
-            "/help - Show this help\\n"
-            "/ping - Check whether the bot is responding"
+            "Available commands:\n"
+            "/start - Open main menu\n"
+            "/help - Show help\n"
+            "/ping - Check bot status"
         )
 
 
-async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_message:
-        await update.effective_message.reply_text("Pong! Bot is running.")
+        await update.effective_message.reply_text(
+            "Pong! Bot is running."
+        )
 
 
-async def health(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "service": "telegram-bot"})
+async def button_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    if not query:
+        return
+
+    await query.answer()
+
+    if query.data == "help":
+        text = (
+            "📚 Help\n\n"
+            "/start - Main menu\n"
+            "/help - Commands\n"
+            "/ping - Bot status"
+        )
+    elif query.data == "about":
+        text = (
+            "ℹ️ About\n\n"
+            "This Telegram bot is running on Render."
+        )
+    elif query.data == "contact":
+        text = (
+            "📞 Contact\n\n"
+            "Contact the bot administrator for assistance."
+        )
+    elif query.data == "ping":
+        text = "Pong! Bot is running."
+    else:
+        text = "Unknown option. Send /start to reopen the menu."
+
+    await query.message.reply_text(text)
 
 
-async def main() -> None:
+async def health(request: web.Request):
+    return web.json_response({
+        "status": "ok",
+        "service": "telegram-bot",
+    })
+
+
+async def main():
     if not BOT_TOKEN:
         raise RuntimeError(
-            "BOT_TOKEN environment variable is missing. Add it in Render "
-            "Dashboard > your service > Environment."
+            "BOT_TOKEN is missing. Add it in Render Environment."
         )
 
-    # Render Web Services require an HTTP listener on 0.0.0.0:$PORT.
     web_app = web.Application()
     web_app.router.add_get("/", health)
     web_app.router.add_get("/health", health)
+
     runner = web.AppRunner(web_app)
     await runner.setup()
-    site = web.TCPSite(web_app_runner := runner, host="0.0.0.0", port=PORT)
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info("Health server listening on 0.0.0.0:%s", PORT)
+    logger.info("Health server listening on port %s", PORT)
 
     telegram_app = Application.builder().token(BOT_TOKEN).build()
     telegram_app.add_handler(CommandHandler("start", start))
     telegram_app.add_handler(CommandHandler("help", help_command))
     telegram_app.add_handler(CommandHandler("ping", ping))
+    telegram_app.add_handler(CallbackQueryHandler(button_handler))
 
     try:
         await telegram_app.initialize()
         await telegram_app.start()
+
         if telegram_app.updater is None:
-            raise RuntimeError("Telegram updater could not be initialized.")
-        await telegram_app.updater.start_polling(drop_pending_updates=False)
+            raise RuntimeError("Telegram updater unavailable.")
+
+        await telegram_app.updater.start_polling()
         logger.info("Telegram polling started.")
+
         await asyncio.Event().wait()
+
     finally:
-        logger.info("Shutting down bot...")
+        logger.info("Shutting down...")
         with suppress(Exception):
             if telegram_app.updater and telegram_app.updater.running:
                 await telegram_app.updater.stop()
