@@ -748,20 +748,19 @@ async def general_message_handler(update: Update, context: ContextTypes.DEFAULT_
     # Support Ticket Mode
     if state == "SUPPORT_TICKET":
         query_text = update.message.text or "Sent a photo/document."
-        USER_STATE.pop(uid, None) # Clear state
+        USER_STATE.pop(uid, None)
         
-        # Send to admins
         for admin in ADMIN_IDS:
             try:
                 await context.bot.send_message(admin, f"🆘 **New Support Ticket**\nFrom ID: `{uid}`\nName: {update.effective_user.full_name}\n\nMessage: {query_text}", parse_mode="Markdown")
             except: pass
             
-        await update.effective_message.reply_text("✅ The technical support mode is turned off. Your request has been sent to the admin. Go to the menu: /start")
+        await update.effective_message.reply_text("✅ Your request has been sent to the admin. Go to the menu: /start")
         return
 
     # Payment Approval Mode
     elif state and state.startswith("PAYMENT_"):
-        USER_STATE.pop(uid, None) # Clear state
+        USER_STATE.pop(uid, None)
         method = state.split("_")[1]
         proof_text = update.message.text or "Sent a photo (Screenshot)."
         
