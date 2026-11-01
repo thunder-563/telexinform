@@ -1,4 +1,4 @@
-import os, sqlite3, logging, asyncio, shutil
+import os, sqlite3, logging, asyncio, shutil, re, html, secrets
 from datetime import datetime, timezone, timedelta
 from contextlib import closing
 from aiohttp import web
@@ -26,11 +26,19 @@ DAILY_REWARD = 10
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('telexinform')
 
-# SQLite helpers: existing users table is migrated in place, never dropped.
+import leakosint
+
+TOKENS_PER_SEARCH = int(os.getenv('TOKENS_PER_SEARCH', '100'))
+leakosint.URL = API_URL or leakosint.URL
+leakosint.TOKEN = API_TOKEN or leakosint.TOKEN
+leakosint.BOT_NAME = os.getenv('LEAK_BOT_NAME', '').strip()
+
 def db():
     c = sqlite3.connect(DB_FILE, timeout=30)
     c.row_factory = sqlite3.Row
     c.execute('PRAGMA foreign_keys=ON')
+    c.execute('PRAGMA journal_mode=WAL')
+    c.execute('PRAGMA busy_timeout=5000')
     return c
 
 def now_dt(): return datetime.now(timezone.utc)
@@ -50,7 +58,6 @@ def init_db():
           balance REAL NOT NULL DEFAULT 0, withdrawal_balance REAL NOT NULL DEFAULT 0,
           is_banned INTEGER NOT NULL DEFAULT 0, last_daily_bonus TEXT, incognito_mode INTEGER NOT NULL DEFAULT 0,
           search_depth INTEGER NOT NULL DEFAULT 300, token_regen REAL NOT NULL DEFAULT 0.1, last_token_update TEXT)''')
-        # Preserve/migrate older database schemas.
         cols = {
           'referrer_id':'INTEGER','tokens':'INTEGER NOT NULL DEFAULT 10000','token_capacity':'INTEGER NOT NULL DEFAULT 10000',
           'language':"TEXT NOT NULL DEFAULT 'en'",'timezone':"TEXT NOT NULL DEFAULT 'UTC'",'currency':"TEXT NOT NULL DEFAULT 'INR'",
@@ -73,8 +80,22 @@ def init_db():
           CREATE TABLE IF NOT EXISTS payment_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,plan TEXT NOT NULL,amount REAL NOT NULL,method TEXT NOT NULL,proof_file_id TEXT,proof_text TEXT,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL,reviewed_at TEXT,reviewed_by INTEGER);
           CREATE TABLE IF NOT EXISTS support_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,admin_id INTEGER,body TEXT NOT NULL,created_at TEXT NOT NULL,direction TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS incognito_searches(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,username TEXT,display_name TEXT,category TEXT NOT NULL,query_text TEXT NOT NULL,created_at TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS idx_logs_user ON request_logs(user_id,id DESC);
+          CREATE INDEX IF NOT EXISTS idx_incog_user ON incognito_searches(user_id,id DESC);
         ''')
         c.commit()
+
+SEARCH_TOOLS = {'mail','name','phone','password','car','ip','social','number','mass','file'}
+QUOTED_TOOLS = {'mail','name','password','car','mass','file'}
+TOOL_HINT = {
+ 'mail':'email bhejo: name@gmail.com','name':'pura naam bhejo','phone':'number bhejo: 9876543210',
+ 'password':'email ya username bhejo','car':'number plate bhejo: DL01AB1234','ip':'IP bhejo: 8.8.8.8',
+ 'social':'username bhejo (bina @)','number':'number bhejo','mass':'ek line mein ek query, max 5 lines',
+ 'file':'file naam, email ya naam bhejo'}
+TOOL_LABEL = {'mail':'📧 Mail Search','name':'👤 Name Search','phone':'📱 Phone Search','password':'🔐 Password Search',
+ 'car':'🚗 Car Search','ip':'🌐 IP Search','social':'📲 Social Media','number':'☎️ Number Lookup',
+ 'mass':'📚 Mass Search','file':'🔒 Advanced File Search'}
+PAGES = {}
 
 def setting(key, default=''):
     with closing(db()) as c:
@@ -83,6 +104,7 @@ def setting(key, default=''):
 
 def set_setting(key,value):
     with closing(db()) as c: c.execute('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,str(value))); c.commit()
+
 def user_row(uid):
     with closing(db()) as c:
         r=c.execute('SELECT * FROM users WHERE user_id=?',(uid,)).fetchone()
@@ -100,6 +122,7 @@ def user_row(uid):
             if earned>0:
                 c.execute('UPDATE users SET tokens=MIN(token_capacity,tokens+?),last_token_update=? WHERE user_id=?',(earned,now(),uid)); c.commit()
         return c.execute('SELECT * FROM users WHERE user_id=?',(uid,)).fetchone()
+
 def user_count():
     with closing(db()) as c: return c.execute('SELECT COUNT(*) n FROM users').fetchone()['n']
 def user_ids():
@@ -114,6 +137,7 @@ def update_user(uid,field,value):
     allowed={'language','timezone','currency','notifications_enabled','incognito_mode','search_depth','token_regen'}
     if field not in allowed: return
     with closing(db()) as c: c.execute(f'UPDATE users SET {field}=? WHERE user_id=?',(value,uid)); c.commit()
+
 def register(uid,referrer=None):
     with closing(db()) as c:
         if c.execute('SELECT 1 FROM users WHERE user_id=?',(uid,)).fetchone(): return False,None
@@ -149,6 +173,49 @@ def active_subscription(uid):
         c.commit(); return None
 
 def admin(uid): return uid in ADMIN_IDS
+
+def _q(cat, value):
+    v = ' '.join(value.split())[:200]
+    return f'"{v}"' if cat in QUOTED_TOOLS else v
+
+def _token_cost(limit, count=1):
+    return max(50, int(TOKENS_PER_SEARCH * (limit / 100))) * count
+
+def _charge_tokens(uid, amount):
+    with closing(db()) as c:
+        cur = c.execute('UPDATE users SET tokens=tokens-? WHERE user_id=? AND tokens>=?', (amount, uid, amount))
+        ok = cur.rowcount > 0
+        c.commit()
+        return ok
+
+def _save_pages(uid, pages):
+    t = now_dt().timestamp()
+    for k, (ts, _) in list(PAGES.items()):
+        if t - ts > 1800: PAGES.pop(k, None)
+    if len(PAGES) > 200: PAGES.pop(next(iter(PAGES)))
+    sid = secrets.token_hex(4)
+    PAGES[sid] = (t, pages)
+    return sid
+
+def _page_kb(sid, i, total):
+    if total <= 1: return None
+    return InlineKeyboardMarkup([[btn('«', f'pg:{sid}:{(i-1) % total}'),
+        btn(f'{i+1}/{total}', 'noop'), btn('»', f'pg:{sid}:{(i+1) % total}')]])
+
+def _strip(t): return re.sub(r'<[^>]+>', '', t)
+
+async def _show_page(q, data):
+    try: _, sid, idx = data.split(':')
+    except ValueError: return
+    item = PAGES.get(sid)
+    if not item:
+        return await safe_edit(q, '⌛ Result expire ho gaya. Dobara search karo.', back('search'))
+    pages = item[1]
+    i = int(idx) % len(pages)
+    kb = _page_kb(sid, i, len(pages))
+    try: await q.edit_message_text(pages[i], parse_mode='HTML', reply_markup=kb)
+    except BadRequest: await q.edit_message_text(_strip(pages[i])[:4000], reply_markup=kb)
+
 async def deny_if_banned(message,uid):
     r=user_row(uid)
     if r and r['is_banned'] and not admin(uid):
@@ -158,14 +225,15 @@ async def deny_if_banned(message,uid):
     return False
 
 def btn(text,data): return InlineKeyboardButton(text,callback_data=data)
+
 def home_kb(uid):
-    # Incognito intentionally exposes only Search Tools on the home screen.
     r=user_row(uid)
     if r and r['incognito_mode']:
         return InlineKeyboardMarkup([[btn('🔎 Search Tools','search')]])
     rows=[[btn('🔎 Search Tools','search')],[btn('👤 My Account','account'),btn('⚙️ Settings','settings')],[btn('📂 Other','other')]]
     if admin(uid): rows.append([btn('🛠 Admin Dashboard','admin')])
     return InlineKeyboardMarkup(rows)
+
 def other_kb():
     rows=[[btn('👥 Refer & Earn','referral'),btn('🛍 Shop / Premium','shop')],
           [btn('💰 Balance & Redeem','balance'),btn('🎁 Daily Reward','daily')],
@@ -174,13 +242,17 @@ def other_kb():
           [btn('🆘 Help & Support','support'),btn('❓ FAQ','faq')],
           [btn('📡 Bot Status','botstatus'),btn('⬅️ Main Menu','home')]]
     return InlineKeyboardMarkup(rows)
+
 def back(data='home'): return InlineKeyboardMarkup([[btn('⬅️ Back',data)]])
+
 async def delete_after_delay(bot, chat_id, message_id, delay=60):
     await asyncio.sleep(delay)
     try: await bot.delete_message(chat_id=chat_id,message_id=message_id)
     except TelegramError: pass
+
 def admin_kb():
     return InlineKeyboardMarkup([[btn('📊 Overview / Statistics','adm:stats'),btn('👥 User Management','adm:users')],[btn('🔍 Find User','adm:find'),btn('🧰 User Actions','adm:manage')],[btn('🧾 Request Logs','adm:logs'),btn('🕶 Incognito Searches','adm:incognito')],[btn('👥 Referrals','adm:referrals'),btn('🎟 Promo Codes','adm:promos')],[btn('⭐ Subscriptions','adm:subs'),btn('💳 Payments','adm:payments')],[btn('📣 Broadcast','adm:broadcast'),btn('🛠 Maintenance','adm:maintenance')],[btn('📡 API Status','adm:api'),btn('🧪 API Test','adm:apitest')],[btn('🗄 Database Backup','adm:backup'),btn('📬 Notifications','adm:notifs')],[btn('🆘 Support Replies','adm:support'),btn('📚 Admin Commands','adm:commands')],[btn('⬅️ Main Menu','home')]])
+
 def two_col(items,prefix,back_to='settings'):
     rows=[]; row=[]
     for label,val in items:
@@ -189,6 +261,7 @@ def two_col(items,prefix,back_to='settings'):
     if row: rows.append(row)
     rows.append([btn('⬅️ Back',back_to)])
     return InlineKeyboardMarkup(rows)
+
 async def safe_edit(q,text,markup=None,**kwargs):
     try: await q.edit_message_text(text,reply_markup=markup,**kwargs)
     except BadRequest as e:
@@ -196,6 +269,7 @@ async def safe_edit(q,text,markup=None,**kwargs):
             try: await q.message.reply_text(text,reply_markup=markup,**kwargs)
             except TelegramError: log.exception('Failed to send callback response')
     except TelegramError: log.exception('Failed to edit callback response')
+
 async def safe_answer(q,text=None,alert=False):
     try: await q.answer(text=text,show_alert=alert)
     except TelegramError: pass
@@ -211,10 +285,13 @@ async def start(update:Update,context:ContextTypes.DEFAULT_TYPE):
         try: await context.bot.send_message(credited,f'🎉 Referral joined! +{setting("referral_reward",REFERRAL_REWARD)} tokens credited.')
         except TelegramError: pass
     await update.effective_message.reply_text(f'👋 Welcome to TelexInform, {u.first_name or "User"}!\n\nChoose an option below.',reply_markup=home_kb(u.id))
+
 async def help_cmd(update,context):
     await update.effective_message.reply_text('📘 Commands\n/start /help /ping /id /referral /redeem CODE\nAdmin: /admin /stats /check ID /addbalance ID AMOUNT /addtokens ID AMOUNT /ban ID /unban ID /maintenance /backup /broadcast TEXT /createpromo CODE REWARD MAX_USES [HOURS] /reply ID MESSAGE /apitest',reply_markup=home_kb(update.effective_user.id))
+
 async def ping(update,context): await update.effective_message.reply_text('🏓 Pong! Bot is running.')
 async def id_cmd(update,context): await update.effective_message.reply_text(f'🆔 Telegram ID: {update.effective_user.id}')
+
 async def incognito_cmd(update,context):
     uid=update.effective_user.id; r=user_row(uid)
     if not r: register(uid); r=user_row(uid)
@@ -224,14 +301,18 @@ async def incognito_cmd(update,context):
         await update.effective_message.reply_text('🕶 Incognito ON. Main menu is reduced to Search Tools only. Queries are omitted from personal history, but are retained in a separate admin audit log. Search messages and bot responses are scheduled for deletion after 60 seconds.',reply_markup=home_kb(uid))
     else:
         await update.effective_message.reply_text('✅ Incognito OFF. All main menu sections are restored.',reply_markup=home_kb(uid))
+
 async def referral_cmd(update,context):
     u=update.effective_user; me=await context.bot.get_me(); await update.effective_message.reply_text(f'👥 Refer & Earn\n\nYour link:\nhttps://t.me/{me.username}?start={u.id}\n\nReward: {setting("referral_reward",REFERRAL_REWARD)} tokens per eligible new user.\nSuccessful referrals: {referrals(u.id)}',disable_web_page_preview=True)
+
 async def admin_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     await update.effective_message.reply_text(f'🛠 Admin Dashboard\nRegistered users: {user_count()}',reply_markup=admin_kb())
+
 async def stats_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     await send_stats(update.effective_message)
+
 async def send_stats(message):
     with closing(db()) as c:
         total=c.execute('SELECT COUNT(*) n FROM users').fetchone()['n']; banned=c.execute('SELECT COUNT(*) n FROM users WHERE is_banned=1').fetchone()['n']
@@ -239,10 +320,23 @@ async def send_stats(message):
         pending=c.execute("SELECT COUNT(*) n FROM payment_requests WHERE status='pending'").fetchone()['n']; subs=c.execute('SELECT COUNT(*) n FROM subscriptions WHERE active=1').fetchone()['n']
         balance=c.execute('SELECT COALESCE(SUM(balance),0) n FROM users').fetchone()['n']; refs=c.execute('SELECT COUNT(*) n FROM referral_rewards').fetchone()['n']
     await message.reply_text(f'📊 TELEXINFORM STATISTICS\n\n👥 Registered users: {total}\n🚫 Banned users: {banned}\n🔎 Search requests: {searches}\n📡 API requests: {api}\n👥 Successful referrals: {refs}\n⭐ Active subscription records: {subs}\n💳 Pending payments: {pending}\n💰 Total user balance: {balance:.2f}',reply_markup=admin_kb())
-async def api_status_text(): return f'📡 API configuration\nEndpoint configured: {"Yes" if API_URL else "No"}\nToken configured: {"Yes" if API_TOKEN else "No"}\nAPI integration is intentionally not used in this build.'
+
+async def api_status_text():
+    return (f'📡 API configuration\nEndpoint: {API_URL or "not set"}\nToken: {"set" if API_TOKEN else "not set"}\n'
+            f'Daily budget left: ${leakosint.budget_left():.4f}\nRPS: {leakosint.RPS}\nCache TTL: {leakosint.CACHE_TTL}s')
+
 async def apitest_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
-    await update.effective_message.reply_text(await api_status_text()+'\n\nNo provider test was run because API work is paused.')
+    q=' '.join(context.args).strip() or 'test'
+    await update.effective_message.reply_text(f'🧪 Testing API with: {q}')
+    try:
+        data,cached,ms,est=await leakosint.search(_q('mail',q),100)
+        pages=leakosint.render_pages(data,max_pages=2)
+        await update.effective_message.reply_text(
+            f'✅ API OK · {ms} ms · cache={cached} · est ${est:.5f}\nBudget left ${leakosint.budget_left():.4f}\n\n{_strip(pages[0])[:2500]}')
+    except Exception as e:
+        await update.effective_message.reply_text(f'❌ {type(e).__name__}: {e}'[:900])
+
 async def broadcast_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     msg=' '.join(context.args).strip()
@@ -253,7 +347,9 @@ async def broadcast_cmd(update,context):
         if not r or not r['notifications_enabled']: continue
         try: await context.bot.send_message(uid,'📢 Announcement\n\n'+msg); notify(uid,msg); sent+=1
         except TelegramError: failed+=1
+        await asyncio.sleep(0.05)
     await update.effective_message.reply_text(f'Broadcast finished.\nSent: {sent}\nFailed: {failed}')
+
 async def check_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     if not context.args or not context.args[0].isdigit(): return await update.effective_message.reply_text('Usage: /check TELEGRAM_ID')
@@ -261,6 +357,7 @@ async def check_cmd(update,context):
     if not r: return await update.effective_message.reply_text('User not found in database.')
     sub=active_subscription(uid)
     await update.effective_message.reply_text(f'👤 User {uid}\nRegistered: {r["first_seen"]}\nTokens: {r["tokens"]}/{r["token_capacity"]}\nBalance: {r["balance"]:.2f} {r["currency"]}\nWithdrawal: {r["withdrawal_balance"]:.2f}\nSearches: {r["searches_count"]}\nReferrals: {referrals(uid)}\nBanned: {bool(r["is_banned"])}\nSubscription: {sub["plan"] if sub else "None"}')
+
 async def adjust_cmd(update,context,field):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     if len(context.args)<2 or not context.args[0].isdigit(): return await update.effective_message.reply_text(f'Usage: /{"addbalance" if field=="balance" else "addtokens"} TELEGRAM_ID AMOUNT')
@@ -275,8 +372,10 @@ async def adjust_cmd(update,context,field):
         c.commit()
     notify(uid,f'Admin credited {amount} {"balance" if field=="balance" else "tokens"}.')
     await update.effective_message.reply_text(f'Updated {field} for {uid}.')
+
 async def addbalance_cmd(u,c): await adjust_cmd(u,c,'balance')
 async def addtokens_cmd(u,c): await adjust_cmd(u,c,'tokens')
+
 async def ban_cmd(update,context,value):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     if not context.args or not context.args[0].isdigit(): return await update.effective_message.reply_text(f'Usage: /{"ban" if value else "unban"} TELEGRAM_ID')
@@ -287,12 +386,15 @@ async def ban_cmd(update,context,value):
         c.execute('UPDATE users SET is_banned=? WHERE user_id=?',(1 if value else 0,uid)); c.commit()
     notify(uid,'Your account has been restricted by an administrator.' if value else 'Your account restriction has been lifted.')
     await update.effective_message.reply_text(f'User {uid} {"banned" if value else "unbanned"}.')
+
 async def ban_user(u,c): await ban_cmd(u,c,True)
 async def unban_user(u,c): await ban_cmd(u,c,False)
+
 async def maintenance_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     value='0' if setting('maintenance_mode','0')=='1' else '1'; set_setting('maintenance_mode',value)
     await update.effective_message.reply_text(f'Maintenance mode: {"ON" if value=="1" else "OFF"}')
+
 async def backup_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     dest=f'{DB_FILE}.backup-{now_dt().strftime("%Y%m%d-%H%M%S")}'
@@ -304,6 +406,7 @@ async def backup_cmd(update,context):
     finally:
         try: os.remove(dest)
         except OSError: pass
+
 async def createpromo_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     if len(context.args)<3: return await update.effective_message.reply_text('Usage: /createpromo CODE BALANCE_REWARD MAX_USES [EXPIRY_HOURS]')
@@ -317,6 +420,7 @@ async def createpromo_cmd(update,context):
         with closing(db()) as c: c.execute('INSERT INTO promo_codes(code,reward,max_uses,expires_at,created_at) VALUES(?,?,?,?,?)',(code,reward,maxuses,exp,now())); c.commit()
     except sqlite3.IntegrityError: return await update.effective_message.reply_text('That promo code already exists.')
     await update.effective_message.reply_text(f'Promo created: {code}\nBalance reward: {reward}\nMax uses: {maxuses}\nExpires: {exp or "Never"}')
+
 async def togglepromo_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     if not context.args: return await update.effective_message.reply_text('Usage: /togglepromo CODE')
@@ -363,6 +467,7 @@ async def redeem_cmd(update,context):
     if not user_row(update.effective_user.id): register(update.effective_user.id)
     if not context.args: return await update.effective_message.reply_text('Usage: /redeem CODE')
     await redeem_code(update.effective_message,update.effective_user.id,context.args[0])
+
 async def redeem_code(message,uid,rawcode):
     code=rawcode.strip().upper()
     with closing(db()) as c:
@@ -380,6 +485,7 @@ async def redeem_code(message,uid,rawcode):
         c.execute('UPDATE promo_codes SET uses=uses+1 WHERE code=?',(code,)); c.commit()
     notify(uid,f'Promo {code} redeemed. Balance +{p["reward"]:.2f}, tokens +{p["token_reward"]}.')
     await message.reply_text(f'✅ Promo redeemed!\nBalance added: {p["reward"]:.2f}\nTokens added: {p["token_reward"]}')
+
 async def reply_cmd(update,context):
     if not admin(update.effective_user.id): return await update.effective_message.reply_text('⛔ Admin only.')
     if len(context.args)<2 or not context.args[0].isdigit(): return await update.effective_message.reply_text('Usage: /reply TELEGRAM_ID message')
@@ -398,34 +504,40 @@ async def account_text(uid,u):
       f'💵 Balance: {r["balance"]:.2f} {r["currency"]}\n💳 Withdrawal balance: {r["withdrawal_balance"]:.2f} {r["currency"]}\n'
       f'👥 Referrals: {referrals(uid)}\n🌐 Language: {r["language"]}\n🕒 Timezone: {r["timezone"]}\n🔔 Notifications: {"ON" if r["notifications_enabled"] else "OFF"}\n'
       f'🕶 Incognito: {"ON" if r["incognito_mode"] else "OFF"}\n🚫 Banned: {bool(r["is_banned"])}\n📅 Registered: {r["first_seen"]}')
+
 async def settings_text(q,uid):
     r=user_row(uid)
     kb=InlineKeyboardMarkup([[btn(f'🌐 Language: {r["language"]}','setlang')],[btn(f'🕒 Timezone: {r["timezone"]}','settz')],[btn(f'💱 Currency: {r["currency"]}','setcur')],[btn(f'🔔 Notifications: {"ON" if r["notifications_enabled"] else "OFF"}','toggle')],[btn(f'🕶 Incognito: {"ON" if r["incognito_mode"] else "OFF"}','incognito')],[btn('♻️ Reset settings','resetsettings')],[btn('⬅️ Main Menu','home')]])
     note='\n\nIncognito: searches are hidden from your personal history. For transparency, query details are retained in a separate admin audit section; search messages are scheduled for deletion after 60 seconds.'
     await safe_edit(q,'⚙️ Settings\nLanguage/timezone/currency preferences are saved. Currency conversion is display-only; no live FX rate is used.'+note,kb)
+
 async def support_text(q):
     rows=[]
     if SUPPORT_USERNAME: rows.append([InlineKeyboardButton('💬 Contact Support',url=f'https://t.me/{SUPPORT_USERNAME}')])
     rows.append([btn('✉️ Send support message','supportmsg'),btn('⬅️ Main Menu','home')])
     await safe_edit(q,'🆘 Help & Support\n\nContact support using the button or send a message through this bot. Do not send passwords or secrets.',InlineKeyboardMarkup(rows))
+
 async def search_menu(q):
-    items=[('📧 Mail Search','mail'),('👤 Name Search','name'),('📱 Phone Search','phone'),('🔐 Password Search (restricted)','password'),('🚗 Car Search','car'),('🌐 IP Search','ip'),('📲 Social Media','social'),('☎️ Number Lookup','number'),('📚 Mass Search','mass'),('🔒 Advanced File Search (VIP)','file')]
+    items=[('📧 Mail Search','mail'),('👤 Name Search','name'),('📱 Phone Search','phone'),('🔐 Password Search (VIP)','password'),('🚗 Car Search','car'),('🌐 IP Search','ip'),('📲 Social Media','social'),('☎️ Number Lookup','number'),('📚 Mass Search','mass'),('🔒 Advanced File Search (VIP)','file')]
     rows=[]
     for i in range(0,len(items),2): rows.append([btn(items[j][0],f'search:{items[j][1]}') for j in range(i,min(i+2,len(items)))])
     r=user_row(q.from_user.id)
     if r and r['incognito_mode']:
         rows.append([btn('🕶 Turn Incognito OFF','incognito')])
         rows.append([btn('⬅️ Main Menu','home')])
-        text='🔎 Search Tools — INCOGNITO\n\nYour search is not added to personal search history. Admins can review query details in a separate audit section. Search message and bot response are scheduled for deletion after 60 seconds. API lookups are paused; no external result is returned.'
+        text='🔎 Search Tools — INCOGNITO\n\nYour search is not added to personal search history. Admins can review query details in a separate audit section. Search message and bot response are scheduled for deletion after 60 seconds.'
     else:
         rows.append([btn('🧾 Search History','history'),btn('⬅️ Main Menu','home')])
-        text='🔎 Search Tools\n\nSearch UI and request history are available. API lookups are paused. No private leaked records or credentials are retrieved.'
+        text=f'🔎 Search Tools\n\nLive leak-database lookup. Default cost ~{_token_cost(100)} tokens per search. Repeated queries are cached and cost nothing.'
     await safe_edit(q,text,InlineKeyboardMarkup(rows))
+
 async def shop_menu(q):
     rows=[[btn('⏱ 1 Hour','plan:1h'),btn('📅 1 Day','plan:1d')],[btn('🗓 1 Week','plan:1w'),btn('🗓 1 Month','plan:1m')],[btn('📆 1 Year','plan:1y'),btn('♾ Forever','plan:forever')],[btn('🔎 Search Depth Upgrade','upgrade:depth'),btn('🪙 Token Limit Upgrade','upgrade:tokens')],[btn('⚡ Token Regen Upgrade','upgrade:regen'),btn('💰 Fill Balance','balance')],[btn('⬅️ Main Menu','home')]]
-    await safe_edit(q,'🛍 Shop / Premium\n\nChoose a plan or upgrade. Payment requests are manually reviewed by an admin. Set PRICE_* and payment destination environment variables before accepting real payments.',InlineKeyboardMarkup(rows))
+    await safe_edit(q,'🛍 Shop / Premium\n\nChoose a plan or upgrade. Payment requests are manually reviewed by an admin.',InlineKeyboardMarkup(rows))
+
 async def balance_menu(q):
     await safe_edit(q,'💰 Balance & Promo Codes\n\nUse /redeem CODE or the Redeem Code button. Choose top-up to enter the amount you want to pay.',InlineKeyboardMarkup([[btn('➕ Request Balance Top-up','topupstart')],[btn('🎟 Redeem Code','redeemmenu')],[btn('⬅️ Main Menu','home')]]))
+
 def payment_instruction(method):
     values={'UPI':UPI_ID,'Paytm':PAYTM_NUMBER,'USDT':USDT_WALLET,'BTC':BTC_WALLET}
     value=values.get(method,'')
@@ -441,7 +553,57 @@ async def create_payment(q,uid,plan,method,amount_override=None):
     with closing(db()) as c:
         cur=c.execute('INSERT INTO payment_requests(user_id,plan,amount,method,status,created_at) VALUES(?,?,?,?,?,?)',(uid,plan,amount,method,'pending',now())); pid=cur.lastrowid; c.commit()
     notify(uid,f'Payment request #{pid} created; status pending.')
-    await safe_edit(q,f'💳 Payment Request #{pid}\n\nItem: {plan}\nAmount: ₹{amount:.2f}\nMethod: {method}\n{payment_instruction(method)}\nStatus: Pending\n\nSend payment proof as a photo or document, with caption containing request ID #{pid}. Admin will review it manually. This bot does not automatically verify payments.',InlineKeyboardMarkup([[btn('📎 Submit proof instructions','proofhelp')],[btn('⬅️ Shop','shop'),btn('🏠 Main Menu','home')]]))
+    await safe_edit(q,f'💳 Payment Request #{pid}\n\nItem: {plan}\nAmount: ₹{amount:.2f}\nMethod: {method}\n{payment_instruction(method)}\nStatus: Pending\n\nSend payment proof as a photo or document, with caption containing request ID #{pid}. Admin will review it manually.',InlineKeyboardMarkup([[btn('📎 Submit proof instructions','proofhelp')],[btn('⬅️ Shop','shop'),btn('🏠 Main Menu','home')]]))
+
+async def run_search(context,message,u,category,raw):
+    r=user_row(u.id)
+    if not r: register(u.id); r=user_row(u.id)
+    limit=max(100,min(10000,int(r['search_depth'] or 100)))
+
+    if category=='mass':
+        queries=[' '.join(x.split())[:200] for x in raw.split('\n') if x.strip()][:5]
+    else:
+        queries=[raw.strip()[:200]]
+    if not queries:
+        return await message.reply_text('Khaali query.',reply_markup=home_kb(u.id))
+
+    cost=_token_cost(limit,len(queries))
+    if r['tokens'] < cost:
+        return await message.reply_text(
+            f'🪙 Tokens kam hain.\nChahiye: {cost}\nHai: {r["tokens"]}\n'
+            f'Regeneration: {r["token_regen"]}/sec — thoda wait karo ya Shop se upgrade lo.',
+            reply_markup=home_kb(u.id))
+
+    status=await message.reply_text(f'🔎 {len(queries)} query chal rahi hai (limit {limit})…')
+    pages=[]; used_api=0; spend=0.0
+    try:
+        for q in queries:
+            data,cached,ms,est=await leakosint.search(_q(category,q),limit)
+            if not cached: used_api+=1; spend+=est
+            pages.append(f'<b>🔎 {html.escape(q)}</b>\n<i>{ms} ms{" · cache" if cached else ""}</i>')
+            pages.extend(leakosint.render_pages(data,max_pages=12))
+            if len(pages)>=30: break
+    except leakosint.BudgetExceeded as e:
+        await status.edit_text(f'💸 {e}',reply_markup=home_kb(u.id)); return status
+    except leakosint.ApiError as e:
+        await status.edit_text(f'❌ {html.escape(str(e))}',reply_markup=home_kb(u.id)); return status
+    except Exception:
+        log.exception('search failed')
+        await status.edit_text('❌ Kuch galat ho gaya.',reply_markup=home_kb(u.id)); return status
+
+    _charge_tokens(u.id,cost)
+    with closing(db()) as c:
+        c.execute('UPDATE users SET api_requests_count=api_requests_count+? WHERE user_id=?',(used_api,u.id))
+        c.commit()
+
+    sid=_save_pages(u.id,pages)
+    foot=f'\n\n<i>🪙 -{cost} · API ${spend:.4f}</i>'
+    first=pages[0][:3300]+foot
+    kb=_page_kb(sid,0,len(pages))
+    try: await status.edit_text(first,parse_mode='HTML',reply_markup=kb)
+    except BadRequest: await status.edit_text(_strip(first)[:4000],reply_markup=kb)
+    return status
+
 async def user_message(update,context):
     m=update.effective_message; u=update.effective_user
     if not m or not u: return
@@ -460,22 +622,23 @@ async def user_message(update,context):
         if not code: return await m.reply_text('Send a valid promo code text.')
         await redeem_code(m,u.id,code); return
     if state=='search':
-        category=context.user_data.pop('search_category','search'); context.user_data.pop('state',None)
-        query_text=(m.text or m.caption or '[attachment]').strip()[:1000]
+        category=context.user_data.pop('search_category','mail'); context.user_data.pop('state',None)
+        query_text=(m.text or m.caption or '').strip()[:1000]
         r=user_row(u.id); incognito=bool(r and r['incognito_mode'])
         with closing(db()) as c:
             c.execute('UPDATE users SET searches_count=searches_count+1 WHERE user_id=?',(u.id,))
             if category=='file': c.execute('UPDATE users SET file_queries_count=file_queries_count+1 WHERE user_id=?',(u.id,))
             if incognito:
-                # Separate, clearly disclosed admin audit log; never appears in personal search history.
                 c.execute('INSERT INTO incognito_searches(user_id,username,display_name,category,query_text,created_at) VALUES(?,?,?,?,?,?)',
                           (u.id,('@'+u.username) if u.username else None,u.full_name or 'Unknown',category,query_text,now()))
             c.commit()
-        if not incognito:
-            log_action(u.id,f'search:{category}')
-            notify(u.id,f'Search request recorded ({category}). API is paused; no result was queried.')
-        response=await m.reply_text((f'🕶 Incognito request received: {category}\n\nThis request is not added to your personal search history. Admin audit retention is disclosed in the Incognito notice. API integration is paused, so no external lookup was performed. This message and your query message will be deleted after 60 seconds.' if incognito else f'✅ Request recorded: {category}\n\nAPI integration is paused, so no external lookup was performed and no results are fabricated.'),reply_markup=home_kb(u.id))
-        if incognito:
+        if not incognito: log_action(u.id,f'search:{category}')
+        if not query_text:
+            return await m.reply_text('Khaali query bheji. Dobara try karo.',reply_markup=home_kb(u.id))
+        if category not in SEARCH_TOOLS:
+            return await m.reply_text('Unknown search category.',reply_markup=home_kb(u.id))
+        response=await run_search(context,m,u,category,query_text)
+        if incognito and response:
             context.application.create_task(delete_after_delay(context.bot,m.chat_id,m.message_id,60),update=update)
             context.application.create_task(delete_after_delay(context.bot,response.chat_id,response.message_id,60),update=update)
         return
@@ -534,6 +697,7 @@ async def user_message(update,context):
             if not r or not r['notifications_enabled']: continue
             try: await context.bot.send_message(uid,'📢 Announcement\n\n'+msg); notify(uid,msg); sent+=1
             except TelegramError: failed+=1
+            await asyncio.sleep(0.05)
         return await m.reply_text(f'Broadcast complete. Sent {sent}, failed {failed}.',reply_markup=admin_kb())
     if state=='admin_promo' and admin(u.id):
         context.user_data.pop('state',None)
@@ -541,7 +705,6 @@ async def user_message(update,context):
         if len(parts)<3: return await m.reply_text('Format: CODE BALANCE_REWARD MAX_USES [EXPIRY_HOURS]')
         context.args=parts
         return await createpromo_cmd(update,context)
-    # payment proof may be sent without state only if there is an open request
     if m.text and not m.text.startswith('/'):
         await m.reply_text('Use the menu buttons or /help.',reply_markup=home_kb(u.id))
 
@@ -569,6 +732,7 @@ async def approve_payment(update,context,approve=True):
     try: await context.bot.send_message(req['user_id'],f'Your payment request #{pid} was {status}.')
     except TelegramError: pass
     await update.effective_message.reply_text(f'Request #{pid} {status}.')
+
 async def approvepayment_cmd(u,c): await approve_payment(u,c,True)
 async def rejectpayment_cmd(u,c): await approve_payment(u,c,False)
 
@@ -577,10 +741,11 @@ async def callbacks(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if user_row(u.id) is None: register(u.id)
     current_user=user_row(u.id)
     if current_user and current_user['incognito_mode'] and not admin(u.id):
-        allowed={'home','search','incognito'}
-        if d not in allowed and not d.startswith('search:'):
+        if d not in {'home','search','incognito','noop'} and not d.startswith(('search:','pg:')):
             return await safe_edit(q,'🕶 Incognito is ON. Only Search Tools are available. Use /incognito to turn it off.',home_kb(u.id))
     if d not in ('home','botstatus','faq','support') and await callback_access_blocked(q,u.id): return
+    if d=='noop': return
+    if d.startswith('pg:'): return await _show_page(q,d)
     if d=='home':
         r=user_row(u.id)
         title='🕶 Incognito Mode\nOnly Search Tools are available. Use /incognito to turn Incognito off.' if r and r['incognito_mode'] and not admin(u.id) else '🏠 TelexInform Main Menu'
@@ -589,10 +754,11 @@ async def callbacks(update:Update,context:ContextTypes.DEFAULT_TYPE):
     elif d=='search': await search_menu(q)
     elif d.startswith('search:'):
         cat=d.split(':',1)[1]
-        if cat=='file' and not active_subscription(u.id): return await safe_edit(q,'🔒 Advanced File Search is a VIP-only menu option. Subscribe to unlock access.',InlineKeyboardMarkup([[btn('🛍 Shop','shop')],[btn('⬅️ Search Tools','search')]]))
-        if cat=='password': return await safe_edit(q,'🔐 Password lookup is disabled. This bot will not search for or expose credentials. Choose another lawful search category.',back('search'))
+        if cat in ('password','file') and not active_subscription(u.id):
+            return await safe_edit(q,'🔒 Ye tool subscription-only hai.',InlineKeyboardMarkup([[btn('🛍 Shop','shop')],[btn('⬅️ Search Tools','search')]]))
         context.user_data['state']='search'; context.user_data['search_category']=cat
-        await safe_edit(q,f'Enter a query for {cat}. Your request will be logged; external API lookups are paused.',back('search'))
+        r=user_row(u.id); limit=r['search_depth'] if r else 100
+        await safe_edit(q,f'{TOOL_LABEL.get(cat,cat)}\n\n{TOOL_HINT.get(cat,"query bhejo")}\n\nLimit: {limit} · Cost: ~{_token_cost(limit)} tokens',back('search'))
     elif d=='history':
         with closing(db()) as c: rows=c.execute('SELECT action,created_at FROM request_logs WHERE user_id=? ORDER BY id DESC LIMIT 10',(u.id,)).fetchall()
         body='\n'.join(f'• {r["created_at"]} — {r["action"]}' for r in rows) or 'No search history yet.'
@@ -642,8 +808,8 @@ async def callbacks(update:Update,context:ContextTypes.DEFAULT_TYPE):
         await safe_edit(q,f'🔔 Notifications: {"ON" if r["notifications_enabled"] else "OFF"}\n\n{body}',InlineKeyboardMarkup([[btn('⚙️ Settings','settings')],[btn('⬅️ Main Menu','home')]]))
     elif d=='support': await support_text(q)
     elif d=='supportmsg': context.user_data['state']='support'; await safe_edit(q,'✉️ Send your support message in the next message.',back('support'))
-    elif d=='faq': await safe_edit(q,'❓ FAQ\n\n• Tokens and referral rewards are stored in the database.\n• Promo codes can be redeemed with /redeem CODE.\n• Payments are manually reviewed.\n• API searches are paused.\n• Never share passwords or secrets.',back())
-    elif d=='botstatus': await safe_edit(q,f'📡 Bot Status\n\nStatus: Running\nRegistered users: {user_count()}\nMaintenance: {"ON" if setting("maintenance_mode","0")=="1" else "OFF"}',back())
+    elif d=='faq': await safe_edit(q,'❓ FAQ\n\n• Tokens regenerate over time; each search costs tokens.\n• Referral rewards and promo codes are stored in the database.\n• Payments are manually reviewed.\n• VIP tools need an active subscription.\n• Never share passwords or secrets.',back())
+    elif d=='botstatus': await safe_edit(q,f'📡 Bot Status\n\nStatus: Running\nRegistered users: {user_count()}\nMaintenance: {"ON" if setting("maintenance_mode","0")=="1" else "OFF"}\nAPI budget left: ${leakosint.budget_left():.4f}',back())
     elif d=='shop': await shop_menu(q)
     elif d=='balance': await balance_menu(q)
     elif d=='topupstart': context.user_data['state']='topup_amount'; await safe_edit(q,'Enter the balance top-up amount in INR (1–1,000,000).',back('balance'))
@@ -653,7 +819,7 @@ async def callbacks(update:Update,context:ContextTypes.DEFAULT_TYPE):
         await create_payment(q,u.id,'balance',method,amount_override=amount)
     elif d.startswith('plan:'):
         plan=d.split(':',1)[1]
-        await safe_edit(q,f'Plan selected: {plan}\nChoose a payment method. The price must be configured in environment variables before a request can be created.',InlineKeyboardMarkup([[btn('UPI','pay:'+plan+':UPI'),btn('Paytm','pay:'+plan+':Paytm')],[btn('USDT','pay:'+plan+':USDT'),btn('BTC','pay:'+plan+':BTC')],[btn('⬅️ Shop','shop')]]))
+        await safe_edit(q,f'Plan selected: {plan}\nChoose a payment method.',InlineKeyboardMarkup([[btn('UPI','pay:'+plan+':UPI'),btn('Paytm','pay:'+plan+':Paytm')],[btn('USDT','pay:'+plan+':USDT'),btn('BTC','pay:'+plan+':BTC')],[btn('⬅️ Shop','shop')]]))
     elif d.startswith('upgrade:'):
         plan=d.split(':',1)[1]
         await safe_edit(q,f'Upgrade selected: {plan}',InlineKeyboardMarkup([[btn('UPI',f'pay:{plan}:UPI'),btn('Paytm',f'pay:{plan}:Paytm')],[btn('USDT',f'pay:{plan}:USDT'),btn('BTC',f'pay:{plan}:BTC')],[btn('⬅️ Shop','shop')]]))
@@ -711,7 +877,7 @@ async def callbacks(update:Update,context:ContextTypes.DEFAULT_TYPE):
             value='0' if setting('maintenance_mode','0')=='1' else '1'; set_setting('maintenance_mode',value)
             return await safe_edit(q,f'Maintenance is now {"OFF" if value=="0" else "ON"}.',admin_kb())
         if action=='api': return await safe_edit(q,await api_status_text(),admin_kb())
-        if action=='apitest': return await safe_edit(q,await api_status_text()+'\n\nNo network/API test run: API integration is paused.',admin_kb())
+        if action=='apitest': return await apitest_cmd(update,context)
         if action=='backup':
             dest=f'{DB_FILE}.backup-{now_dt().strftime("%Y%m%d-%H%M%S")}'
             try:
@@ -734,6 +900,7 @@ async def callbacks(update:Update,context:ContextTypes.DEFAULT_TYPE):
         if action=='commands':
             return await safe_edit(q,'📚 ADMIN COMMANDS\n/admin /stats /check ID /addbalance ID AMOUNT /addtokens ID AMOUNT\n/ban ID /unban ID /maintenance /backup /broadcast TEXT\n/createpromo CODE REWARD MAX_USES [EXPIRY_HOURS] /togglepromo CODE /deletepromo CODE\n/grantplan ID PLAN [DAYS] /removesub ID\n/reply ID MESSAGE /approvepayment ID /rejectpayment ID /apitest',admin_kb())
     else: await safe_edit(q,'Unknown menu action.',home_kb(u.id))
+
 async def callback_access_blocked(q,uid):
     r=user_row(uid)
     if r and r['is_banned'] and not admin(uid): await safe_edit(q,'⛔ Your account is restricted.',back()); return True
@@ -742,18 +909,24 @@ async def callback_access_blocked(q,uid):
 
 async def health_root(request): return web.Response(text='TelexInform bot is running.')
 async def health_check(request): return web.json_response({'ok':True,'service':'telexinform'})
+
 async def post_init(app):
+    await leakosint.start()
     webapp=web.Application(); webapp.router.add_get('/',health_root); webapp.router.add_get('/health',health_check)
     runner=web.AppRunner(webapp); await runner.setup(); site=web.TCPSite(runner,'0.0.0.0',PORT); await site.start(); app.bot_data['health_runner']=runner
+
 async def post_shutdown(app):
+    await leakosint.stop()
     runner=app.bot_data.get('health_runner')
     if runner: await runner.cleanup()
 
 def main():
     if not BOT_TOKEN: raise RuntimeError('BOT_TOKEN missing. Set it in environment variables.')
+    if not API_TOKEN: log.warning('AUTHORIZED_API_TOKEN is empty — searches will fail.')
     init_db()
     app=Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
     handlers=[CommandHandler('start',start),CommandHandler('help',help_cmd),CommandHandler('ping',ping),CommandHandler('id',id_cmd),CommandHandler('incognito',incognito_cmd),CommandHandler('referral',referral_cmd),CommandHandler('admin',admin_cmd),CommandHandler('stats',stats_cmd),CommandHandler('broadcast',broadcast_cmd),CommandHandler('check',check_cmd),CommandHandler('addbalance',addbalance_cmd),CommandHandler('addtokens',addtokens_cmd),CommandHandler('ban',ban_user),CommandHandler('unban',unban_user),CommandHandler('maintenance',maintenance_cmd),CommandHandler('backup',backup_cmd),CommandHandler('createpromo',createpromo_cmd),CommandHandler('togglepromo',togglepromo_cmd),CommandHandler('deletepromo',deletepromo_cmd),CommandHandler('grantplan',grantplan_cmd),CommandHandler('removesub',removesub_cmd),CommandHandler('redeem',redeem_cmd),CommandHandler('reply',reply_cmd),CommandHandler('apitest',apitest_cmd),CommandHandler('approvepayment',approvepayment_cmd),CommandHandler('rejectpayment',rejectpayment_cmd),CallbackQueryHandler(callbacks),MessageHandler((filters.TEXT|filters.PHOTO|filters.Document.ALL)&~filters.COMMAND,user_message)]
     for h in handlers: app.add_handler(h)
     app.run_polling(drop_pending_updates=False)
+
 if __name__=='__main__': main()
